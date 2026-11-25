@@ -57,11 +57,64 @@ impl Storage {
         if image.len() as u64 > SIZE {
             return Err("update payload exceeds flash storage aperture".into());
         }
-        Ok(Self {
+        let mut storage = Self {
             image,
             session: Session::default(),
             dirty: Default::default(),
-        })
+        };
+        storage.replay_journal()?;
+        Ok(storage)
+    }
+    /// Research input: `FUJIMOD_FLASH_JOURNAL=FILE` keeps the guest's own erases and programs
+    /// across runs. Each one is appended as `E OFFSET SIZE` or `P OFFSET HEXBYTES` and the file is
+    /// replayed onto the overlay when the storage is built, so a later run starts from the flash
+    /// the earlier one left. Unset, nothing is read or written.
+    fn journal() -> Option<std::path::PathBuf> {
+        std::env::var_os("FUJIMOD_FLASH_JOURNAL").map(Into::into)
+    }
+    fn replay_journal(&mut self) -> Result<(), String> {
+        let Some(path) = Self::journal() else { return Ok(()) };
+        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
+        let bad = |line: &str| format!("{}: bad flash journal line {line:?}", path.display());
+        let number = |field: Option<&str>| field.and_then(|f| u64::from_str_radix(f, 16).ok());
+        let mut count = 0usize;
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let kind = fields.next();
+            let offset = number(fields.next()).ok_or_else(|| bad(line))?;
+            match kind {
+                Some("E") => {
+                    let size = number(fields.next()).ok_or_else(|| bad(line))?;
+                    Self::extent(offset, size as usize)?;
+                    for a in offset..offset + size {
+                        self.page(a / PAGE as u64)[a as usize % PAGE] = 0xff;
+                    }
+                }
+                Some("P") => {
+                    let hex = fields.next().ok_or_else(|| bad(line))?.as_bytes();
+                    Self::extent(offset, hex.len() / 2)?;
+                    for (a, pair) in (offset..).zip(hex.chunks_exact(2)) {
+                        let byte = std::str::from_utf8(pair)
+                            .ok()
+                            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                            .ok_or_else(|| bad(line))?;
+                        self.page(a / PAGE as u64)[a as usize % PAGE] &= byte;
+                    }
+                }
+                _ => return Err(bad(line)),
+            }
+            count += 1;
+        }
+        eprintln!("FUJIMOD XP5 flash journal: replayed {count} writes from {}", path.display());
+        Ok(())
+    }
+    fn record(line: String) {
+        use std::io::Write;
+        let Some(path) = Self::journal() else { return };
+        eprintln!("FUJIMOD XP5 flash journal: {}", &line[..line.len().min(40)]);
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
     }
     fn extent(offset: u64, n: usize) -> Result<(), String> {
         if offset.checked_add(n as u64).is_none_or(|e| e > SIZE) {
@@ -143,6 +196,8 @@ impl Storage {
             self.page(a / PAGE as u64)[a as usize % PAGE] &= b;
         }
         self.session.write_enable = false;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Self::record(format!("P {offset:x} {hex}"));
         Ok(())
     }
     pub fn erase(&mut self, offset: u64, size: usize) -> Result<(), String> {
@@ -158,6 +213,7 @@ impl Storage {
             self.page(a / PAGE as u64)[a as usize % PAGE] = 0xff;
         }
         self.session.write_enable = false;
+        Self::record(format!("E {offset:x} {size:x}"));
         Ok(())
     }
 }

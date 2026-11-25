@@ -611,13 +611,41 @@ impl RunHost {
         }
         let advanced = match result {
             Ok(advanced) => advanced,
-            Err(error) => return Err(stop_error(&session.board, *policy, error)),
+            Err(error) => {
+                if std::env::var_os("FUJIMOD_TRAP_PAGE").is_some() {
+                    for core in 0..4 {
+                        let read = |n| {
+                            session
+                                .board
+                                .read_register(core, fujimod_emulator_cpu::Register::X(n))
+                                .unwrap_or(0)
+                        };
+                        let mut frame = read(29);
+                        let mut chain = Vec::new();
+                        for _ in 0..16 {
+                            let mut pair = [0u8; 16];
+                            if frame == 0 || session.board.inspect_physical(frame, &mut pair).is_err() {
+                                break;
+                            }
+                            chain.push(format!("{:#x}", u64::from_le_bytes(pair[8..].try_into().unwrap())));
+                            frame = u64::from_le_bytes(pair[..8].try_into().unwrap());
+                        }
+                        eprintln!(
+                            "FUJIMOD XP5 trap core {core}: lr={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} chain {}",
+                            read(30), read(0), read(1), read(2), read(3), chain.join(">")
+                        );
+                    }
+                }
+                return Err(stop_error(&session.board, *policy, error));
+            }
         };
         if !advanced {
             return Err("board is quiescent without an input or device deadline".into());
         }
         session.board.check_discovery_callee_stubs()?;
         let now = session.board.now();
+        watch_words(&session.board, now);
+        trap_page(&session.board, now);
         // A guest-time cadence goes quiet when the guest advances slowly; report on host time too.
         if Instant::now() >= *next_wall_status {
             phase.record("status", &session.board, None)?;
@@ -902,6 +930,105 @@ fn print_hashes(board: &fujimod_emulator::board::Board, run_directory: &Path, ra
     }
     if let Err(error) = std::fs::write(run_directory.join("hash.jsonl"), lines) {
         eprintln!("FUJIMOD XP5 hash: {error}");
+    }
+}
+
+
+/// Research aid: `FUJIMOD_TRAP_PAGE=HEXADDR@MS` makes the 16 KiB page holding that physical
+/// address read-only on the A53 cores once guest time reaches MS, so the next store to it stops
+/// the run with the storing core's PC. It changes execution (the run ends there).
+fn trap_page(board: &fujimod_emulator::board::Board, now: u64) {
+    use std::sync::{Mutex, OnceLock};
+    static TRAP: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
+    let trap = TRAP.get_or_init(|| {
+        Mutex::new(std::env::var("FUJIMOD_TRAP_PAGE").ok().and_then(|text| {
+            let (address, at) = text.split_once('@')?;
+            Some((
+                u64::from_str_radix(address.trim_start_matches("0x"), 16).ok()? & !0x3fff,
+                at.parse::<u64>().ok()? * 1_000_000,
+            ))
+        }))
+    });
+    let Ok(mut trap) = trap.lock() else { return };
+    if let Some((page, at)) = *trap
+        && at <= now
+    {
+        *trap = None;
+        for core in 0..4 {
+            let result = board.cpu(core).and_then(|cpu| cpu.protect(page, 0x4000, 1));
+            eprintln!("FUJIMOD XP5 trap page {page:#x} on core {core}: {result:?} (tick {now})");
+        }
+    }
+}
+
+/// Research aid: `FUJIMOD_WATCH_WORDS=ADDR[,ADDR...]` (hexadecimal physical addresses) prints each
+/// listed 32-bit guest word whenever a scheduling step finds it changed, with the guest time. It
+/// samples between steps, so a value that changes and changes back inside one step is not seen.
+/// It reads guest memory only.
+fn watch_words(board: &fujimod_emulator::board::Board, now: u64) {
+    use std::sync::{Mutex, OnceLock};
+    static WORDS: OnceLock<Mutex<Vec<(u64, Option<u32>)>>> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        Mutex::new(
+            std::env::var("FUJIMOD_WATCH_WORDS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|field| u64::from_str_radix(field.trim().trim_start_matches("0x"), 16).ok())
+                .map(|address| (address, None))
+                .collect(),
+        )
+    });
+    let Ok(mut words) = words.lock() else { return };
+    for (address, last) in words.iter_mut() {
+        let mut bytes = [0u8; 4];
+        if board.inspect_physical(*address, &mut bytes).is_err() {
+            continue;
+        }
+        let value = u32::from_le_bytes(bytes);
+        if *last != Some(value) {
+            if let Some(old) = *last {
+                // Where the A53 cores stand at the step that found the change (a hint at the writer).
+                let cores = (0..4)
+                    .map(|core| {
+                        let read = |register| board.read_register(core, register).unwrap_or(0);
+                        format!(
+                            "{:#x}/{:#x}/{:#x}/{:#x}",
+                            read(fujimod_emulator_cpu::Register::Pc),
+                            read(fujimod_emulator_cpu::Register::X(30)),
+                            read(fujimod_emulator_cpu::Register::X(0)),
+                            read(fujimod_emulator_cpu::Register::X(1))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                // Return addresses up each core's frame chain (identity-mapped stacks only).
+                let chains = (0..4)
+                    .map(|core| {
+                        let mut frame =
+                            board.read_register(core, fujimod_emulator_cpu::Register::X(29)).unwrap_or(0);
+                        let mut chain = Vec::new();
+                        for _ in 0..14 {
+                            let mut pair = [0u8; 16];
+                            if frame == 0 || board.inspect_physical(frame, &mut pair).is_err() {
+                                break;
+                            }
+                            chain.push(format!(
+                                "{:#x}",
+                                u64::from_le_bytes(pair[8..].try_into().unwrap())
+                            ));
+                            frame = u64::from_le_bytes(pair[..8].try_into().unwrap());
+                        }
+                        chain.join(">")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                eprintln!(
+                    "FUJIMOD XP5 word: {:.4} s {address:#x} {old:#x} -> {value:#x} pc/lr/x0/x1 {cores} chains {chains}",
+                    now as f64 / 1e9
+                );
+            }
+            *last = Some(value);
+        }
     }
 }
 

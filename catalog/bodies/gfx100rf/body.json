@@ -45,7 +45,10 @@
     ]
   },
   "parts": [
-    "gfx100rf-serial-nor"
+    "gfx100rf-serial-nor",
+    "power-controller",
+    "serial-calibration",
+    "bis-configuration"
   ],
   "wiring": [
     {
