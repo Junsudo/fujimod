@@ -161,6 +161,12 @@ fn mailbox_pins(soc: &Soc, base: u64, companion: usize) -> Result<mailbox::Pins,
         request: companion_line("request")?,
         control: companion_line("control")?,
         reply: controller_line("reply")?,
+        // Optional: a SoC record without the row leaves the companion's notify word unwired.
+        notify: block
+            .interrupts
+            .iter()
+            .find(|row| row.output == "notify")
+            .map(|row| row.line),
         status: controller_line("status")?,
         fault: controller_line("fault")?,
     })
@@ -1052,6 +1058,26 @@ pub(crate) fn open_from(
         let storage = resources.storage.as_ref().ok_or("a user profile needs flash storage")?;
         for (offset, bytes) in &profile.records {
             storage.seed_bytes(*offset, bytes)?;
+        }
+    }
+    // Research aid: `FUJIMOD_FLASH_SEED=OFFSET:PATH[,OFFSET:PATH...]` lays local files over the
+    // update-derived flash before the board starts (for example a camera's own configuration
+    // read out over the service connection). The files stay local: nothing of them is logged.
+    if let Ok(spec) = std::env::var("FUJIMOD_FLASH_SEED") {
+        let storage = resources.storage.as_ref().ok_or("FUJIMOD_FLASH_SEED needs flash storage")?;
+        for item in spec.split(',').filter(|item| !item.trim().is_empty()) {
+            let (offset, path) = item
+                .trim()
+                .split_once(':')
+                .ok_or_else(|| format!("FUJIMOD_FLASH_SEED needs OFFSET:PATH, not {item}"))?;
+            let offset = match offset.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => offset.parse(),
+            }
+            .map_err(|error| format!("FUJIMOD_FLASH_SEED offset {offset}: {error}"))?;
+            let bytes = std::fs::read(path).map_err(|error| format!("FUJIMOD_FLASH_SEED {path}: {error}"))?;
+            storage.seed_bytes(offset, &bytes)?;
+            eprintln!("FUJIMOD flash seed: {:#x} bytes at {offset:#x}", bytes.len());
         }
     }
     let mut images = initial_images(firmware, state)?;

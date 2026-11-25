@@ -306,6 +306,12 @@ impl Device for Gpio {
             cx.unmodeled();
             return 0;
         }
+        for (port, pin, level) in crate::live_input::gpio(cx.now()) {
+            let mut pins = self.pins.lock().unwrap();
+            if port < pins.ports.len() && pin < 16 {
+                pins.set_input(port, pin, level);
+            }
+        }
         self.route_inputs(cx);
         let pins = self.pins.lock().unwrap();
         if !self.special && offset == 0x500 {
@@ -316,6 +322,16 @@ impl Device for Gpio {
         }
         if let Some((p, r)) = self.address(offset) {
             if r == 5 && !self.special {
+                pins.word(p) as u64
+            } else if r == 5 {
+                // Port 3's sampling word carries the external level of each pin that has one
+                // set (a body that sets none reads the register alone, as before).
+                let port = &pins.ports[p];
+                ((port.registers[r] & !u32::from(port.driven)) | u32::from(port.input & port.driven)) as u64
+            } else if r == 0
+                && !self.special
+                && pins.pad_model == fujimod_emulator_devices::xp5::pins::PadModel::DataLatchPins
+            {
                 pins.word(p) as u64
             } else {
                 pins.ports[p].registers[r] as u64

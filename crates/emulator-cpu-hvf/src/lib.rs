@@ -126,6 +126,8 @@ impl Core {
         let shared = Arc::new(worker::Shared::default());
         let vm = machine.clone();
         let state = shared.clone();
+        // The owner thread (the one that creates the cores and then schedules them).
+        worker::raise_thread_qos();
         let worker = std::thread::Builder::new()
             .name("camera-hvf-vcpu".into())
             .spawn(move || worker::serve(vm, state, rx, reply, event_tx, ready_tx))
@@ -203,7 +205,7 @@ impl Core {
         self.commands
             .send(op)
             .map_err(|_| "HVF worker disconnected")?;
-        let result = self.replies.recv().map_err(|_| "HVF worker reply disconnected")?;
+        let result = worker::recv_spin(&self.replies).map_err(|_| "HVF worker reply disconnected")?;
         self.parked.set(!resumes);
         result
     }
@@ -774,7 +776,7 @@ impl Cpu for Core {
             .map_err(|_| ExecutionError::Backend("HVF worker disconnected".into()))?;
         let mut error = None;
         loop {
-            let event = self.events.recv()
+            let event = worker::recv_spin(&self.events)
                 .map_err(|_| ExecutionError::Backend("HVF worker disconnected during run".into()))?;
             self.parked.set(true);
             let result = match event {
