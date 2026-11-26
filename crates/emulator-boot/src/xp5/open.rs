@@ -1060,26 +1060,6 @@ pub(crate) fn open_from(
             storage.seed_bytes(*offset, bytes)?;
         }
     }
-    // Research aid: `FUJIMOD_FLASH_SEED=OFFSET:PATH[,OFFSET:PATH...]` lays local files over the
-    // update-derived flash before the board starts (for example a camera's own configuration
-    // read out over the service connection). The files stay local: nothing of them is logged.
-    if let Ok(spec) = std::env::var("FUJIMOD_FLASH_SEED") {
-        let storage = resources.storage.as_ref().ok_or("FUJIMOD_FLASH_SEED needs flash storage")?;
-        for item in spec.split(',').filter(|item| !item.trim().is_empty()) {
-            let (offset, path) = item
-                .trim()
-                .split_once(':')
-                .ok_or_else(|| format!("FUJIMOD_FLASH_SEED needs OFFSET:PATH, not {item}"))?;
-            let offset = match offset.strip_prefix("0x") {
-                Some(hex) => u64::from_str_radix(hex, 16),
-                None => offset.parse(),
-            }
-            .map_err(|error| format!("FUJIMOD_FLASH_SEED offset {offset}: {error}"))?;
-            let bytes = std::fs::read(path).map_err(|error| format!("FUJIMOD_FLASH_SEED {path}: {error}"))?;
-            storage.seed_bytes(offset, &bytes)?;
-            eprintln!("FUJIMOD flash seed: {:#x} bytes at {offset:#x}", bytes.len());
-        }
-    }
     let mut images = initial_images(firmware, state)?;
     if let Some(Entry::MaskRom(bytes)) = rom.map(|rom| &rom.entry) {
         images.push(MemoryImage {

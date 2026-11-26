@@ -336,8 +336,7 @@ impl Device for Timer {
                 return self.general[n].words[0].wrapping_add(moved as u32) as u64;
             }
             if w == 0 && self.counts_externally(n) {
-                return self.general[n].words[0].wrapping_add(crate::live_input::dial(n, cx.now()))
-                    as u64;
+                return self.general[n].words[0] as u64;
             }
             return self.general[n].words[w] as u64;
         }
@@ -782,9 +781,6 @@ impl Timer {
             g.count.value = g.count.current(Duration::from_nanos(cx.now()));
             g.count.started_ns = Duration::from_nanos(cx.now()).as_nanos() as u64;
             g.words[w] = value;
-            if w == 0 {
-                crate::live_input::dial_loaded(n);
-            }
             if w == 0 {
                 g.count.value = value;
                 if n == 9

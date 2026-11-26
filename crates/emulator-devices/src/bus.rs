@@ -250,27 +250,6 @@ impl<'a> Cx<'a> {
         Ok(bytes)
     }
     pub fn ram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
-        // Research aid: `FUJIMOD_DEVICE_WRITE_WATCH=HEXADDR` names every device write that
-        // covers that physical address, with the host call stack of the device model.
-        static WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let watch = WATCH.get_or_init(|| {
-            std::env::var("FUJIMOD_DEVICE_WRITE_WATCH")
-                .ok()
-                .and_then(|text| u64::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
-        });
-        if let Some(watch) = *watch
-            && address <= watch
-            && watch < address + bytes.len() as u64
-        {
-            eprintln!(
-                "FUJIMOD device write: {address:#x}+{:#x} cpu={} pc={:#x} now={}\n{}",
-                bytes.len(),
-                self.cpu as isize,
-                self.pc,
-                self.now(),
-                std::backtrace::Backtrace::force_capture()
-            );
-        }
         self.host.ram_write(address, bytes)
     }
     /// Queue an MMIO write to another device, issued by this device as a bus master

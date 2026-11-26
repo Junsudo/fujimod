@@ -126,8 +126,6 @@ pub enum RunStatus {
 struct WakeupState {
     generation: Mutex<u64>,
     changed: Condvar,
-    /// Copy of `generation` for the lock-free poll in `wait_for_change`.
-    published: std::sync::atomic::AtomicU64,
 }
 /// Lossless event notification shared by the owner and asynchronous CPUs.
 #[derive(Clone, Default)]
@@ -147,32 +145,9 @@ impl RunWakeup {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *generation = generation.wrapping_add(1);
-        self.0
-            .published
-            .store(*generation, std::sync::atomic::Ordering::Release);
         self.0.changed.notify_all();
     }
     pub fn wait_for_change(&self, observed: u64) {
-        // Host scheduling only: poll before blocking (see the HVF backend's `spin_budget`);
-        // `FUJIMOD_SPIN_US` sets the poll time in microseconds, 0 blocks at once.
-        static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-        let budget = *BUDGET.get_or_init(|| {
-            std::time::Duration::from_micros(
-                std::env::var("FUJIMOD_SPIN_US")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(200),
-            )
-        });
-        if !budget.is_zero() {
-            let started = std::time::Instant::now();
-            while started.elapsed() < budget {
-                if self.0.published.load(std::sync::atomic::Ordering::Acquire) != observed {
-                    return;
-                }
-                std::hint::spin_loop();
-            }
-        }
         let mut generation = self
             .0
             .generation

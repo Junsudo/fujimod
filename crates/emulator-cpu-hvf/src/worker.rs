@@ -1010,7 +1010,9 @@ impl Processor {
     }
     fn paused(&mut self, commands: &mpsc::Receiver<Op>) -> Result<bool, String> {
         loop {
-            let op = recv_spin(commands).map_err(|_| "HVF owner disconnected in callback")?;
+            let op = commands
+                .recv()
+                .map_err(|_| "HVF owner disconnected in callback")?;
             if let Op::Resume(handled) = op {
                 let _ = self.reply.send(Ok(Value::Empty));
                 return Ok(handled);
@@ -1592,55 +1594,6 @@ impl Drop for Processor {
         }
     }
 }
-/// Host scheduling only: how long a thread polls for the other side of an owner/worker handoff
-/// before it blocks. A blocked thread pays a kernel wakeup (tens of microseconds, more when its
-/// core has gone idle), and a run that traps to the owner thousands of times a guest second is
-/// made of such handoffs. `FUJIMOD_SPIN_US` sets the poll time in microseconds; 0 blocks at once.
-pub(crate) fn spin_budget() -> Duration {
-    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        Duration::from_micros(
-            std::env::var("FUJIMOD_SPIN_US")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(DEFAULT_SPIN_US),
-        )
-    })
-}
-const DEFAULT_SPIN_US: u64 = 200;
-
-/// `recv`, polling for `spin_budget` first.
-pub(crate) fn recv_spin<T>(receiver: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
-    let budget = spin_budget();
-    if !budget.is_zero() {
-        let started = Instant::now();
-        loop {
-            match receiver.try_recv() {
-                Ok(value) => return Ok(value),
-                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            if started.elapsed() >= budget {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-    }
-    receiver.recv()
-}
-
-/// Host scheduling only: the owner and the vCPU workers hand every trap to each other, so they
-/// run at the interactive QoS the budget timer already has. `FUJIMOD_HVF_QOS=0` leaves the
-/// thread's QoS alone.
-pub(crate) fn raise_thread_qos() {
-    if std::env::var("FUJIMOD_HVF_QOS").is_ok_and(|value| value == "0") {
-        return;
-    }
-    unsafe {
-        let _ = ffi::pthread_set_qos_class_self_np(ffi::QOS_CLASS_USER_INTERACTIVE, 0);
-    }
-}
-
 pub fn serve(
     vm: Arc<Machine>,
     shared: Arc<Shared>,
@@ -1649,7 +1602,6 @@ pub fn serve(
     events: mpsc::SyncSender<Event>,
     ready: mpsc::Sender<Result<u64, String>>,
 ) {
-    raise_thread_qos();
     let mut p = match Processor::create(vm, shared, reply) {
         Ok(p) => p,
         Err(e) => {
@@ -1658,7 +1610,7 @@ pub fn serve(
         }
     };
     let _ = ready.send(Ok(p.cpu));
-    while let Ok(op) = recv_spin(&commands) {
+    while let Ok(op) = commands.recv() {
         match op {
             Op::Shutdown => {
                 let _ = p.reply.send(Ok(Value::Empty));

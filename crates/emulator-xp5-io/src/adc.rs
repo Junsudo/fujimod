@@ -38,25 +38,6 @@ fn parse_overrides(spec: &str) -> Result<[Option<u16>; 15], String> {
     }
     Ok(overrides)
 }
-fn pulses() -> &'static [(usize, u16, u64, u64)] {
-    static PULSES: std::sync::OnceLock<Vec<(usize, u16, u64, u64)>> = std::sync::OnceLock::new();
-    PULSES.get_or_init(|| {
-        let spec = std::env::var("XT5_ADC_PULSE").unwrap_or_default();
-        spec.split(',')
-            .filter_map(|item| {
-                let (level, span) = item.split_once('@')?;
-                let (channel, sample) = level.split_once('=')?;
-                let (start, end) = span.split_once('-')?;
-                Some((
-                    channel.trim().parse().ok()?,
-                    sample.trim().parse().ok()?,
-                    start.trim().parse().ok()?,
-                    end.trim().parse().ok()?,
-                ))
-            })
-            .collect()
-    })
-}
 impl Adc {
     pub fn new(samples: [u16; 15]) -> Result<Self, String> {
         if samples.iter().any(|v| *v > 4095) {
@@ -135,19 +116,6 @@ impl Device for Adc {
             0xc => self.state.ack as u64,
             0x10..=0x48 => {
                 let n = ((offset - 0x10) / 4) as usize;
-                // Research aid: XT5_ADC_PULSE=CHANNEL=SAMPLE@START_MS-END_MS[,...] presents a
-                // sample for a span of guest time (a held ladder key) on a body whose
-                // controls are not cataloged yet.
-                if let Some(sample) = crate::live_input::adc(n, cx.now()) {
-                    return sample as u64;
-                }
-                let ms = cx.now() / 1_000_000;
-                if let Some(&(_, sample, _, _)) = pulses()
-                    .iter()
-                    .find(|&&(channel, _, start, end)| channel == n && (start..end).contains(&ms))
-                {
-                    return sample as u64;
-                }
                 self.overrides[n].unwrap_or(self.state.samples[n]) as u64
             }
             0x4c => self.state.mask as u64,

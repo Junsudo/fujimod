@@ -31,7 +31,7 @@ enum Part {
         #[serde(default)]
         acceleration: [i16; 3],
     },
-    /// The GFX100RF touch panel controller (research aid: the finger comes from the live input).
+    /// The GFX100RF touch panel controller, with no finger on it.
     TouchPanel,
 }
 
@@ -45,8 +45,7 @@ enum Part {
 ///    task reads it twice, once per finger; the second record is empty here;
 ///  - a read that starts at 0x12 gives one byte the task's watchdog (0x14fd4d8) expects to
 ///    change between polls: a counter.
-/// The finger is `live_input::touch()`. Coordinates are passed through as given; their scale
-/// on the body is not known.
+/// No finger is modeled: every record reads not touching.
 #[derive(Default)]
 struct TouchPanel {
     start: std::cell::Cell<u8>,
@@ -68,7 +67,7 @@ impl Registers for TouchPanel {
         Ok(())
     }
     fn read(&mut self, register: u8) -> Result<u8, String> {
-        let (touching, x, y) = fujimod_emulator_xp5_io::live_input::touch();
+        let (touching, x, y) = (false, 0u16, 0u16);
         let offset = register.wrapping_sub(self.start.get());
         Ok(match self.start.get() {
             0x10 => [1, 0].get(offset as usize).copied().unwrap_or(0),

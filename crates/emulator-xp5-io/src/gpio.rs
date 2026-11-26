@@ -306,12 +306,6 @@ impl Device for Gpio {
             cx.unmodeled();
             return 0;
         }
-        for (port, pin, level) in crate::live_input::gpio(cx.now()) {
-            let mut pins = self.pins.lock().unwrap();
-            if port < pins.ports.len() && pin < 16 {
-                pins.set_input(port, pin, level);
-            }
-        }
         self.route_inputs(cx);
         let pins = self.pins.lock().unwrap();
         if !self.special && offset == 0x500 {

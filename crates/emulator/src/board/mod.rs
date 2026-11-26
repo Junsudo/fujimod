@@ -62,8 +62,8 @@ use bus::Bus;
 pub use fujimod_emulator_cpu::GuestProfilePhase;
 use fujimod_emulator_cpu::timeline::{Ratio, Target, Timeline};
 use fujimod_emulator_cpu::{
-    Access, Cpu, ExecutionPolicy, Exit, Fault, Hook, HookId, HookRange, Interrupt, Mmio, Model,
-    Register, Run, arm64,
+    Access, Cpu, ExecutionPolicy, Exit, Hook, HookId, HookRange, Interrupt, Mmio, Model, Register,
+    Run, arm64,
 };
 use fujimod_emulator_devices::{Host, Record};
 use serde_json::{Value, json};
@@ -524,71 +524,6 @@ pub struct Board {
     discovery_stub_contexts: Vec<Box<discovery::CalleeStubContext>>,
     translation_cache_size_bytes: u32,
 }
-
-/// Research aid: `FUJIMOD_SCHED_STATS=1` prints, every two host seconds, where `run_inner` spent
-/// host time: concurrent windows, serialized slices per core (count, engine time, instructions),
-/// idle skips and the loop's own bookkeeping. It reads clocks only.
-mod sched_stats {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    #[derive(Default)]
-    pub struct Stats {
-        pub enabled: Option<bool>,
-        pub last: Option<Instant>,
-        pub started: Option<Instant>,
-        pub windows: u64,
-        pub window_time: Duration,
-        pub slices: [u64; 8],
-        pub slice_time: [Duration; 8],
-        pub slice_instructions: [u64; 8],
-        pub slice_budget: [u64; 8],
-        pub idle: u64,
-        pub loops: u64,
-        pub prepare_time: Duration,
-        pub discards: u64,
-    }
-    pub static STATS: Mutex<Option<Stats>> = Mutex::new(None);
-    pub fn with(f: impl FnOnce(&mut Stats)) {
-        let Ok(mut guard) = STATS.lock() else { return };
-        let stats = guard.get_or_insert_with(Stats::default);
-        let enabled = *stats
-            .enabled
-            .get_or_insert_with(|| std::env::var_os("FUJIMOD_SCHED_STATS").is_some());
-        if !enabled {
-            return;
-        }
-        f(stats);
-        let now = Instant::now();
-        let started = *stats.started.get_or_insert(now);
-        if stats.last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2)) {
-            stats.last = Some(now);
-            let slices: Vec<String> = (0..8)
-                .filter(|&c| stats.slices[c] != 0)
-                .map(|c| {
-                    format!(
-                        "c{c}:n={} t={:.2}s instr={} budget={}",
-                        stats.slices[c],
-                        stats.slice_time[c].as_secs_f64(),
-                        stats.slice_instructions[c],
-                        stats.slice_budget[c]
-                    )
-                })
-                .collect();
-            eprintln!(
-                "SCHED wall={:.1}s loops={} prepare={:.2}s windows={} t={:.2}s idle={} discards={} serial[{}]",
-                now.duration_since(started).as_secs_f64(),
-                stats.loops,
-                stats.prepare_time.as_secs_f64(),
-                stats.windows,
-                stats.window_time.as_secs_f64(),
-                stats.idle,
-                stats.discards,
-                slices.join(" ")
-            );
-        }
-    }
-}
-
 impl Board {
     /// Per processor translation cache size selected when the board was built.
     pub fn translation_cache_size_bytes(&self) -> u32 {
@@ -938,23 +873,6 @@ impl Board {
                     board.hooks.push((core, hook));
                     board.store_hooks[core] = Some(hook);
                 }
-            }
-            // Bring-up: report the faulting address of an unmapped M-core
-            // access, which otherwise stops with only a PC. Opt-in
-            // (`FUJIMOD_MCORE_FAULT_HOOK`): a hook the block-mode switch does
-            // not own keeps the M-core under the per-instruction observer
-            // (`sync_block_mode` requires `hook_count() == own`), which cost
-            // about half of a GFX100RF boot's host time.
-            if board.cpus[core].model() == fujimod_emulator_cpu::Model::CortexM4
-                && std::env::var_os("FUJIMOD_MCORE_FAULT_HOOK").is_some()
-            {
-                let hook = unsafe {
-                    board.cpus[core].install_hook(Hook::Fault {
-                        callback: companion_fault,
-                        data,
-                    })?
-                };
-                board.hooks.push((core, hook));
             }
         }
         board.state.borrow_mut().refresh_deadlines()?;
@@ -1652,7 +1570,6 @@ impl Board {
                     next_progress = instructions.saturating_add(100_000);
                 }
             }
-            let loop_started = std::time::Instant::now();
             let mut s = self.state.borrow_mut();
             s.apply_memory(&self.cpus)?;
             s.refresh_processors()?;
@@ -1738,14 +1655,7 @@ impl Board {
                         return Err("scheduler made no progress at a device deadline".into());
                     }
                     drop(s);
-                    let window_started = std::time::Instant::now();
                     self.interactive_window(&cores, budget, quantum, boundary)?;
-                    sched_stats::with(|stats| {
-                        stats.loops += 1;
-                        stats.windows += 1;
-                        stats.window_time += window_started.elapsed();
-                        stats.prepare_time += window_started.duration_since(loop_started);
-                    });
                     completed_slice = None;
                     continue;
                 }
@@ -1773,11 +1683,6 @@ impl Board {
                     idle_mark = Some(executed);
                 }
                 s.timeline.advance_waiting(true, until)?;
-                sched_stats::with(|stats| {
-                    stats.loops += 1;
-                    stats.idle += 1;
-                    stats.prepare_time += loop_started.elapsed();
-                });
                 continue;
             };
             if core != start || self.slice_left.get() == 0 {
@@ -1868,7 +1773,6 @@ impl Board {
                 };
                 if discard {
                     self.cpus[core].invalidate_code(None)?;
-                    sched_stats::with(|stats| stats.discards += 1);
                 }
                 if let Some(shadow) = shadow {
                     if discard {
@@ -1911,7 +1815,6 @@ impl Board {
             // Block execution has no engine counter: the board debits entries.
             let mut limit = budget;
             self.state.borrow_mut().run_entries[core] = 0;
-            let slice_started = std::time::Instant::now();
             let mut result = cpu.run(Run {
                 begin: if cpu.model() == fujimod_emulator_cpu::Model::CortexM4
                     || matches!(
@@ -1961,7 +1864,6 @@ impl Board {
             }
             engine_guard.stop();
             engine_guard.set_instructions(cpu.instruction_progress().unwrap_or(0));
-            let slice_elapsed = slice_started.elapsed();
             let mut s = self.state.borrow_mut();
             s.active_slice = None;
             s.mprofile_loops.end_run();
@@ -2035,15 +1937,6 @@ impl Board {
             );
             engine_guard.set_instructions(entered);
             engine_guard.finish(reason);
-            sched_stats::with(|stats| {
-                stats.loops += 1;
-                let c = core.min(7);
-                stats.slices[c] += 1;
-                stats.slice_time[c] += slice_elapsed;
-                stats.slice_instructions[c] += entered;
-                stats.slice_budget[c] += budget as u64;
-                stats.prepare_time += slice_started.duration_since(loop_started);
-            });
             if entered > budget as u64 && s.execution_policy == ExecutionPolicy::Exact {
                 return Err("CPU exceeded its requested instruction budget".into());
             }
@@ -2201,25 +2094,6 @@ impl Board {
                 && !s.memory.watching_writes()
                 && self.cpus[core].features().translation_filter
                 && self.cpus[core].hook_count() == Some(own);
-            if std::env::var_os("FUJIMOD_SCHED_STATS").is_some() {
-                static SEEN: std::sync::Mutex<Option<[bool; 5]>> = std::sync::Mutex::new(None);
-                let now = [
-                    self.block_execution.get(),
-                    s.entry_points[core].is_empty(),
-                    !s.memory.watching_writes(),
-                    self.cpus[core].features().translation_filter,
-                    self.cpus[core].hook_count() == Some(own),
-                ];
-                if let Ok(mut seen) = SEEN.lock() {
-                    if *seen != Some(now) {
-                        eprintln!(
-                            "SCHED block mode core {core}: option {} no_entry_points {} no_write_watch {} translation_filter {} hooks_own {} (hook_count {:?}, own {own})",
-                            now[0], now[1], now[2], now[3], now[4], self.cpus[core].hook_count()
-                        );
-                        *seen = Some(now);
-                    }
-                }
-            }
             (blocks.active, wanted)
         };
         if active != wanted {
@@ -3908,7 +3782,6 @@ impl Host for Services<'_> {
         self.set_core_irq(cpu, line, true)
     }
     fn set_core_irq(&mut self, cpu: usize, line: u32, level: bool) -> Result<(), String> {
-
         if let Some(Some(controller)) = self.core_interrupts.get(cpu) {
             controller.inputs.level(line, level)?;
             if let Some((limit, rows)) = self.irq_observations.as_mut()
@@ -4640,10 +4513,6 @@ unsafe fn read(offset: u64, size: u32, data: *mut c_void) -> u64 {
 // The async owner pump parks every peer before dispatching this callback.
 // Sensitive CPU memory operations retire only after it returns.
 unsafe fn synchronization_barrier(_: *mut c_void) {}
-unsafe fn companion_fault(fault: Fault, address: u64, size: i32, value: i64, _: *mut c_void) -> bool {
-    eprintln!("FUJIMOD-MCORE-FAULT {fault:?} address={address:#x} size={size} value={value:#x}");
-    false
-}
 unsafe fn write(offset: u64, size: u32, value: u64, data: *mut c_void) {
     unsafe {
         access(data, offset, size, Some(value));

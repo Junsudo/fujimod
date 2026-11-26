@@ -253,19 +253,6 @@ impl Device for InputBuffer {
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, n: u8, value: u64) {
         self.advance(cx);
         let o = address.wrapping_sub(self.wiring.base);
-        // Research aid: `FUJIMOD_INPUT_BUFFER_TRACE=1` prints the control words (+0, +4, +8) and
-        // every word that holds an address of the statistics SRAM (0xff800000..0xff810000).
-        // `FUJIMOD_INPUT_BUFFER_TRACE=all` prints every write.
-        if std::env::var("FUJIMOD_INPUT_BUFFER_TRACE").is_ok_and(|mode| {
-            mode == "all" || matches!(o, 0 | 4 | 8) || (0xff80_0000..0xff81_0000).contains(&value)
-        }) {
-            eprintln!(
-                "FUJIMOD input-buffer {:#x}+{o:#x} = {value:#x} t={} pc={:#x}",
-                self.wiring.base,
-                cx.now(),
-                cx.pc
-            );
-        }
         if self.retains(o, n) && o != self.wiring.ready {
             self.state.lock().unwrap().regs.insert(o, value as u32);
             return;
