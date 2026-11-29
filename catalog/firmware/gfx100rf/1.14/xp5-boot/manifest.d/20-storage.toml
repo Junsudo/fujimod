@@ -32,12 +32,7 @@ kind = "clock-gates"
 [device.options]
 configuration_word = 0
 
-[[device]]
-base = 0xff91c000
-size = 0x1000
-kind = "reset-handshake"
-[device.options]
-trigger_offset = 0x1c
+# 0xff91c000 is audio serial instance 0 (66-audio.toml), which also answers the +0x1c reset.
 
 # "Table-driven controller apertures".
 [[device]]

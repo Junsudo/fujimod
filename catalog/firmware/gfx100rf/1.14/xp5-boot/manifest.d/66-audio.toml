@@ -1,0 +1,67 @@
+# Audio: the two audio serial interface instances and the PL330 that moves their samples. Static
+# reading of the 1.14 drivers; the register contract is the X-T5 4.31 one (its 62-audio.toml).
+#
+# Serial driver 0x1478aa8..0x1479058: instance id at id * 0x75000 - 0x6e4000, that is 0xff91c000
+# and 0xff991000 (0x1478d40), the same registers at the same offsets: +0x08 control (0x1478af8),
+# +0x0c format (bits 9..5 written at 0x1478cfc), +0x18 enable (0x1478b20), +0x1c soft reset,
+# +0x24 status, polled for bit 16 or 17 after enable with no timeout (0x1478e44), +0x28 DMA
+# enable (0x1478ba4). Each instance has its own power-up routine that writes 1 to +0x1c and
+# polls bit 0 to 0: instance 0 at 0x1571398 (0xff91c01c), instance 1 at 0x15748bc (0xff99101c).
+# The second is the first step of the camera's beep stream (TSK_SOUND), which DOOM.BIN plays its
+# sound through: with 0xff991000 undeclared the run stopped on that reset write (LR 0x1574918).
+# Instance 0 replaces the former +0x1c-only reset-handshake at 0xff91c000 (20-storage.toml).
+#
+# The receive signal is a host test signal (sine tone or silence) paced at sample_rate_hz; the
+# serial clock dividers are not decoded, so 48 kHz is a declared value. Transmit words are
+# discarded.
+[[device]]
+base = 0xff91c000
+size = 0x1000
+kind = "audio-serial"
+[device.options]
+sample_rate_hz = 48000
+tone_hz = 1000
+tone_amplitude = 0.25
+
+[[device]]
+base = 0xff991000
+size = 0x1000
+kind = "audio-serial"
+[device.options]
+sample_rate_hz = 48000
+tone_hz = 1000
+tone_amplitude = 0.25
+
+# PL330 at 0xff938000 (init 0x147ea94, debug instruction words +0xd00..+0xd0c, INTEN +0x20,
+# INTCLR +0x2c, CSR +0x100, SAR/DAR +0x400/+0x404). Event n is logical source 0x64 + n (byte
+# table 0x19d8a60 entries 0x10..0x17), which the interrupt table 0x19d9d98 (16-byte entries
+# {INTID, priority, type, ...}) gives INTIDs 253..260, priority 0xc0, as on the X-T5.
+# setup_ticks and bytes_per_tick time the PL330's unpaced transfers; functional, not measured.
+[[device]]
+base = 0xff938000
+size = 0x1000
+kind = "audio-dma"
+[device.options]
+irq_base = 253
+setup_ticks = 1000
+bytes_per_tick = 1
+
+# PL330 peripheral request select words: 0x147fc18 writes 0xff90e500 + (request / 2 + 8) * 4
+# (even request: 0x10000 | request; odd: 0x1000000 | request << 8), so requests 0..31 write
+# 0xff90e520..0xff90e55c. The general-DMA routing view owns 0xff90e500..0xff90e51f and its global
+# words start at 0xff90e560. No read was found.
+[[device]]
+base = 0xff90e520
+size = 0x40
+kind = "write-only-registers"
+
+# PL330 thread address bits 34..32: 0x147fa48/0x147fa84 write source/destination at
+# 0xff90e748 + (thread + 8) * 8 / +4, that is 0xff90e788 + thread * 8, after the general-DMA
+# banks' dma-address-high words 0xff90e748..0xff90e787 (60-mcore.toml); 0x147fac0/0x147fb10 read
+# them back. Plain words (register file).
+[[device]]
+base = 0xff90e788
+size = 0x40
+kind = "bringup-stub"
+[device.options]
+registers = []
