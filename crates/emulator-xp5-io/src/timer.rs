@@ -81,7 +81,8 @@ pub struct Timer {
     #[serde(skip)]
     focus_capture: Option<fujimod_emulator_devices::xp5::pins::SharedPins>,
     /// General channel that is the focus position counter (an up/down count of the focus
-    /// motor), and the motor position when the guest last loaded it. Host wiring, not state.
+    /// motor), and the motor position when the guest last loaded it. The channel is host
+    /// wiring; the position is state, which a snapshot keeps (`TimerSnapshot::focus_origin`).
     focus_position: Option<(usize, i64)>,
     /// The counter falls when the motor steps forward.
     focus_position_inverted: bool,
@@ -281,6 +282,7 @@ struct TimerSnapshotRef<'a> {
     general: &'a [General; 16],
     routing: &'a [u32; 2],
     group: &'a u32,
+    focus_origin: i64,
 }
 #[derive(Deserialize)]
 struct TimerSnapshot {
@@ -288,6 +290,13 @@ struct TimerSnapshot {
     general: [General; 16],
     routing: [u32; 2],
     group: u32,
+    /// The focus motor position at the guest's last load of the focus position counter
+    /// (`Timer::focus_position`). Without it a restored counter read the motor's whole travel
+    /// since power-on as movement: on a GFX100RF snapshot the lens position jumped by 118
+    /// counts, the servo never closed the gap, and the lens module's watchdog restarted the
+    /// home search, which ends in its focus error. Snapshots saved before this field read 0.
+    #[serde(default)]
+    focus_origin: i64,
 }
 impl Device for Timer {
     fn name(&self) -> &'static str {
@@ -491,6 +500,7 @@ impl Device for Timer {
                 general: &self.general,
                 routing: &self.routing,
                 group: &self.group,
+                focus_origin: self.focus_position.map_or(0, |(_, origin)| origin),
             },
         )
     }
@@ -508,11 +518,15 @@ impl Device for Timer {
             general,
             routing,
             group,
+            focus_origin,
         } = saved.decode(self.name())?;
         self.counters = counters;
         self.general = general;
         self.routing = routing;
         self.group = group;
+        if let Some((channel, _)) = self.focus_position {
+            self.focus_position = Some((channel, focus_origin));
+        }
         self.publish_pwm();
         Ok(())
     }
@@ -525,7 +539,9 @@ impl Device for Timer {
         saved.base = self.base;
         saved.companion_cpu = self.companion_cpu;
         saved.focus_capture = self.focus_capture.clone();
-        saved.focus_position = self.focus_position;
+        // The channel is this board's wiring; the origin is the saved state.
+        let origin = saved.focus_position.map_or(0, |(_, origin)| origin);
+        saved.focus_position = self.focus_position.map(|(channel, _)| (channel, origin));
         saved.focus_position_inverted = self.focus_position_inverted;
         saved.focus_drive = self.focus_drive;
         saved.companion_idle_divide = self.companion_idle_divide;
@@ -615,6 +631,32 @@ mod tests {
         assert_eq!(restored.read(&mut Cx::new(&mut host, 0, 0, 0), 0x190, 4), 4);
         restored.write(&mut Cx::new(&mut host, 0, 0, 0), 0x190, 4, 0);
         assert_eq!(restored.read(&mut Cx::new(&mut host, 0, 0, 0), 0x190, 4), 0);
+    }
+    /// GFX100RF: the lens module loads the focus position counter (general channel 8) with
+    /// 0x8000 and reads the motor's movement since then. A snapshot taken after the motor has
+    /// moved restores the same reading.
+    #[test]
+    fn the_focus_position_counter_keeps_its_origin_across_a_snapshot() {
+        let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+        let wired = |pins: &fujimod_emulator_devices::xp5::pins::SharedPins| {
+            Timer::new(0)
+                .with_focus_capture(pins.clone())
+                .with_focus_position(8)
+                .with_focus_position_inverted(true)
+        };
+        let mut timer = wired(&pins);
+        let mut host = Host::default();
+        pins.lock().unwrap().focus_position = -118;
+        timer.write(&mut Cx::new(&mut host, 0, 0, 0), 0x180, 4, 0x8000);
+        pins.lock().unwrap().focus_position = 420;
+        let reading = 0x8000 - 538;
+        assert_eq!(timer.read(&mut Cx::new(&mut host, 0, 0, 0), 0x180, 4), reading);
+        let mut restored = wired(&pins);
+        restored.restore_checkpoint(&timer.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.read(&mut Cx::new(&mut host, 0, 0, 0), 0x180, 4), reading);
+        let mut restored = wired(&pins);
+        restored.restore(&timer.save()).unwrap();
+        assert_eq!(restored.read(&mut Cx::new(&mut host, 0, 0, 0), 0x180, 4), reading);
     }
     #[test]
     fn running_general_word0_reads_the_live_count() {
