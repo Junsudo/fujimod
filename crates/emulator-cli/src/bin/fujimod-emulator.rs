@@ -29,6 +29,7 @@ EXR II options: --nand IMAGE --settings MCU.BIN --camera DIR --language TAG --cl
 Run output and limits: --output DIR, --seconds N (guest time), --wall-seconds N (host time), --status-every N (guest time).\n\
 Session inputs: --quantum N, --keys SCRIPT,\n\
 --discovery, --stub NAME@ADDR=VALUE, --patch FILE, --mod MANIFEST, --scene PATH,\n\
+--ram-overlay FILE (XP5; a mod build's ram-overlay.json, written at the run's first boundary),\n\
 --card-image IMAGE, --card-file NAME=PATH, --card-image-2 IMAGE, --card-file-2 NAME=PATH.\n\
 XP5 loader starts put the card in slot 1 and write changed sectors back into IMAGE at the end of the run;\n\
 the -2 options put a second card in slot 2 of a body that has one.\n\
@@ -63,7 +64,7 @@ open boots to REC, prints a JSON report of the firmware, boot, stage and engine,
 --gui opens the desktop window on the opened session before the report.\n";
 
 /// Options that take a value, in help order; `--discovery` and `--gui` are flags.
-const VALUED: [&str; 42] = [
+const VALUED: [&str; 43] = [
     "--configuration",
     "--overlay",
     "--engine",
@@ -85,6 +86,7 @@ const VALUED: [&str; 42] = [
     "--keys",
     "--stub",
     "--patch",
+    "--ram-overlay",
     "--mod",
     "--scene",
     "--card-image",
@@ -115,6 +117,7 @@ struct Boot {
     preferred_languages: Vec<String>,
     stubs: Vec<String>,
     mods: Vec<String>,
+    ram_overlays: Vec<String>,
     card_files: Vec<String>,
     second_card_files: Vec<String>,
     pokes: Vec<String>,
@@ -139,6 +142,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Boot>, String> {
         preferred_languages: Vec::new(),
         stubs: Vec::new(),
         mods: Vec::new(),
+        ram_overlays: Vec::new(),
         card_files: Vec::new(),
         second_card_files: Vec::new(),
         pokes: Vec::new(),
@@ -174,6 +178,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Boot>, String> {
             "--language" => boot.preferred_languages.push(text(value, "language tag")?),
             "--stub" => boot.stubs.push(text(value, "stub")?),
             "--mod" => boot.mods.push(text(value, "mod manifest")?),
+            "--ram-overlay" => boot.ram_overlays.push(text(value, "RAM overlay")?),
             "--card-file" => boot.card_files.push(text(value, "card file")?),
             "--card-file-2" => boot.second_card_files.push(text(value, "card file")?),
             "--poke" => boot.pokes.push(text(value, "memory write")?),
@@ -557,6 +562,9 @@ fn run_exr2(
             "--hash",
         ],
     )?;
+    if !boot_options.ram_overlays.is_empty() {
+        return Err("--ram-overlay applies to XP5 runs".into());
+    }
     let mut loaded_mod = prepare_mod(
         &resolved,
         fujimod_emulator_cpu::Model::CortexR5F,
@@ -782,6 +790,11 @@ fn run_xp5(mut boot_options: Boot, resolved: ResolvedConfiguration) -> Result<Ou
         discovery: boot_options.discovery,
         stubs: std::mem::take(&mut boot_options.stubs),
         patch_file: boot_options.path("--patch"),
+        ram_overlays: boot_options
+            .ram_overlays
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
         mods: std::mem::take(&mut boot_options.mods),
         scene: boot_options.path("--scene"),
         quantum: boot_options
@@ -830,6 +843,9 @@ fn run_xp5(mut boot_options: Boot, resolved: ResolvedConfiguration) -> Result<Ou
 
 fn run_application(mut options: Boot, resolved: ResolvedConfiguration) -> Result<Outcome, String> {
     options.refuse("application-profile", &["--set", "--camera-settings"])?;
+    if !options.ram_overlays.is_empty() {
+        return Err("--ram-overlay applies to XP5 runs".into());
+    }
     options.refuse_second_card("application-profile")?;
     let request = boot::application::Startup {
         update: options.required("--update")?.into(),
