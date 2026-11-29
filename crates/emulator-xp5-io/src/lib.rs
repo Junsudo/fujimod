@@ -9,6 +9,7 @@ pub mod discarded_read;
 pub mod gates;
 pub mod gpio;
 pub mod input_capture;
+pub mod live_input;
 pub mod mailbox;
 pub mod memory_configuration;
 pub mod output_link;

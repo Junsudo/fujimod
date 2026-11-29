@@ -129,6 +129,10 @@ impl Device for Adc {
             0xc => self.state.ack as u64,
             0x10..=0x48 => {
                 let n = ((offset - 0x10) / 4) as usize;
+                // Research aid: a held ladder key typed into a running session (live_input.rs).
+                if let Some(sample) = crate::live_input::adc(n, cx.now()) {
+                    return u64::from(sample);
+                }
                 self.overrides[n].unwrap_or(self.state.samples[n]) as u64
             }
             0x4c => self.state.mask as u64,

@@ -354,7 +354,9 @@ impl Device for Timer {
                 return self.general[n].words[0].wrapping_add(moved as u32) as u64;
             }
             if w == 0 && self.counts_externally(n) {
-                return self.general[n].words[0] as u64;
+                // Research aid: command-dial detents typed into a running session.
+                return self.general[n].words[0].wrapping_add(crate::live_input::dial(n, cx.now()))
+                    as u64;
             }
             return self.general[n].words[w] as u64;
         }
@@ -821,6 +823,7 @@ impl Timer {
             g.count.started_ns = Duration::from_nanos(cx.now()).as_nanos() as u64;
             g.words[w] = value;
             if w == 0 {
+                crate::live_input::dial_loaded(n);
                 g.count.value = value;
                 if n == 9
                     && let Some(pins) = &self.focus_capture
