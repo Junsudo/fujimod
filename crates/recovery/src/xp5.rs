@@ -245,6 +245,12 @@ pub struct StockSelector {
     /// Extents of the RAM image after the reset stage that the card carries as zeros: data the
     /// running firmware loads from the installed flash itself.
     pub cleared: Vec<Cleared>,
+    /// Where the card's RAM image ends: a 4 KiB multiple past the reset stage and every edit.
+    /// The stock selector keeps only the sections below it from the card and the running
+    /// firmware loads the ones above from the installed flash, so the loader need not read them
+    /// (GFX100RF 1.14: section 7 from 0x2be3000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_end: Option<usize>,
 }
 /// The stock stack's extent, for a body whose boot header copies past it.
 ///
@@ -734,11 +740,15 @@ pub(crate) fn package_stock_selector(
     ram: Vec<u8>,
     success_hold_units: u64,
     stop: StartupStop,
+    card_end: Option<usize>,
 ) -> Result<Vec<File>> {
     let mut setup = setup.clone();
-    let stock = setup.stock_selector.take().ok_or_else(|| {
+    let mut stock = setup.stock_selector.take().ok_or_else(|| {
         image::Error::Invalid("The recipe names no stock-selector startup".into())
     })?;
+    if card_end.is_some() {
+        stock.card_end = card_end;
+    }
     require(
         setup.card_boot.is_none(),
         "A stock-selector startup excludes a card-resident setup",
@@ -1313,6 +1323,17 @@ fn package_inner(
             edit_ram(&mut ram, &stock.ram_edits, setup.selector)?;
             // Checked above: the stock word is 1 and the plan's image carries 0.
             put64(&mut ram, setup.selector, 1)?;
+            if let Some(end) = stock.card_end {
+                require(
+                    end.is_multiple_of(0x1000)
+                        && end >= setup.reset_copy_size
+                        && end > setup.selector + 8
+                        && end <= ram.len()
+                        && stock.ram_edits.iter().all(|e| e.address + 4 <= end),
+                    "Stock-selector card end differs",
+                )?;
+                ram.truncate(end);
+            }
         }
         require(
             word(&prefix, setup.bootstrap_offset + 36)?
@@ -1935,6 +1956,7 @@ mod tests {
         ram.extend(std::iter::repeat_n(0x5a, 0x2000));
         setup.stock_selector = Some(StockSelector {
             transfer_clock_divider: None,
+            card_end: None,
             ram_edits: vec![image::Edit {
                 address: 0x100,
                 old: 0xffff_ffff,
@@ -1951,10 +1973,54 @@ mod tests {
     }
 
     #[test]
+    fn stock_selector_card_end_cuts_the_image_and_binds_the_shorter_read() {
+        let (data, setup, ram) = stock_selector_fixture();
+        let whole =
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
+                .unwrap();
+        let end = (ram.len() - 0x1000) & !0xfff;
+        assert!(end >= setup.reset_copy_size && end > 0x104);
+        let cut = package_stock_selector(
+            &data,
+            &setup,
+            ram.clone(),
+            0,
+            StartupStop::Continue,
+            Some(end),
+        )
+        .unwrap();
+        // The same image up to the end and nothing after it; the request's length and CRC
+        // follow the shorter file (package_inner refuses a request that differs from its file).
+        assert_eq!(cut[1].bytes.len(), end);
+        assert_eq!(cut[1].bytes[..], whole[1].bytes[..end]);
+        assert_ne!(cut[0].bytes, whole[0].bytes);
+        // Not a 4 KiB multiple, past the image, or below an edit: refused.
+        for bad in [
+            end + 4,
+            ram.len() + 0x1000,
+            0x1000.min(setup.reset_copy_size.saturating_sub(0x1000)),
+        ] {
+            assert!(
+                package_stock_selector(
+                    &data,
+                    &setup,
+                    ram.clone(),
+                    0,
+                    StartupStop::Continue,
+                    Some(bad)
+                )
+                .is_err(),
+                "{bad:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn stock_selector_startup_keeps_the_updates_selector_and_the_installed_flash() {
         let (data, setup, ram) = stock_selector_fixture();
         let files =
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue).unwrap();
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
+                .unwrap();
         assert_eq!(
             files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             ["marble_init.bin", "ffboot.bin"]
@@ -2035,14 +2101,16 @@ mod tests {
     fn stock_selector_startup_binds_the_recipes_transfer_clock_divider() {
         let (data, mut setup, ram) = stock_selector_fixture();
         let own =
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue).unwrap();
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
+                .unwrap();
         setup
             .stock_selector
             .as_mut()
             .unwrap()
             .transfer_clock_divider = Some(4);
         let bound =
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue).unwrap();
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
+                .unwrap();
         assert_eq!(own[1].bytes, bound[1].bytes);
         let (own, bound) = (&own[0].bytes, &bound[0].bytes);
         let differing: Vec<usize> = (0..own.len())
@@ -2063,7 +2131,7 @@ mod tests {
                 .unwrap()
                 .transfer_clock_divider = Some(divider);
             assert!(
-                package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue)
+                package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
                     .is_err(),
                 "{divider}"
             );
@@ -2081,7 +2149,7 @@ mod tests {
         let with = |change: &dyn Fn(&mut StockSelector)| {
             let mut setup = setup.clone();
             change(setup.stock_selector.as_mut().unwrap());
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue)
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
         };
         assert!(with(&|_| {}).is_ok());
         // An edit whose old word differs, or one of the selector.
@@ -2105,7 +2173,8 @@ mod tests {
         let mut plain = setup.clone();
         plain.stock_selector = None;
         assert!(
-            package_stock_selector(&data, &plain, ram.clone(), 0, StartupStop::Continue).is_err()
+            package_stock_selector(&data, &plain, ram.clone(), 0, StartupStop::Continue, None)
+                .is_err()
         );
         assert!(
             package_stock_selector(
@@ -2113,7 +2182,8 @@ mod tests {
                 &with_frames(setup.clone()),
                 ram.clone(),
                 0,
-                StartupStop::Continue
+                StartupStop::Continue,
+                None
             )
             .is_err()
         );
@@ -2989,7 +3059,8 @@ mod tests {
         setup.secondary_release = vec![1, 2, 3];
         let release = |raw: &[u8], at: usize| word(raw, 0xc000 + at).unwrap();
         let stock =
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue).unwrap();
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::Continue, None)
+                .unwrap();
         assert_eq!(
             release(&stock[0].bytes, template::SETUP_SD_SECONDARY_RELEASE),
             0
@@ -3012,7 +3083,8 @@ mod tests {
     fn the_stock_selector_startup_takes_the_diagnostic_stop() {
         let (data, setup, ram) = stock_selector_fixture();
         let stopped =
-            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::AfterCrc).unwrap();
+            package_stock_selector(&data, &setup, ram.clone(), 0, StartupStop::AfterCrc, None)
+                .unwrap();
         let raw = &stopped[0].bytes;
         let stop = 0xc000 + template::XP5_SETUP_CONFIGURATION + 208;
         assert_eq!(word(raw, stop).unwrap(), 1);
@@ -3020,7 +3092,8 @@ mod tests {
             word(raw, 0xc000 + template::SETUP_SD_REQUEST + 40).unwrap(),
             2
         );
-        let plain = package_stock_selector(&data, &setup, ram, 0, StartupStop::Continue).unwrap();
+        let plain =
+            package_stock_selector(&data, &setup, ram, 0, StartupStop::Continue, None).unwrap();
         assert_eq!(word(&plain[0].bytes, stop).unwrap(), 0);
     }
     #[test]
