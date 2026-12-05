@@ -61,6 +61,33 @@ impl Device for Timer {
 fn build(mode: bus::Mode) -> (Board, Arc<Mutex<Probe>>) {
     build_rprofile(mode, false)
 }
+#[test]
+fn status_observation_matches_report_fields_without_saving_devices() {
+    let (board, probe) = build(bus::Mode::Strict);
+    let saved = board.state();
+    let saves = probe.lock().unwrap().publication_saves;
+    board.read_set_begin().unwrap();
+    let status = board.status_observation().unwrap();
+    let reads = board.read_set_end().unwrap();
+    assert_eq!(reads.devices.into_iter().collect::<Vec<_>>(), vec![0]);
+    assert_eq!(probe.lock().unwrap().publication_saves, saves);
+    for key in [
+        "execution_mode",
+        "execution_policy",
+        "counts_as_boot",
+        "timeline",
+        "instructions",
+        "released",
+        "waiting",
+        "discovery_callee_stubs",
+    ] {
+        assert_eq!(status[key], saved[key], "{key}");
+    }
+    for key in ["unmodeled", "frontier"] {
+        assert_eq!(status["bus"][key], saved["bus"][key], "bus.{key}");
+    }
+}
+
 fn build_rprofile(mode: bus::Mode, counted: bool) -> (Board, Arc<Mutex<Probe>>) {
     build_rprofile_with_inputs(mode, counted, None)
 }
@@ -370,7 +397,7 @@ fn declared_peer_dependencies_wake_without_periodic_deadlines() {
         effects: effects.clone(),
     }));
     graph.depend_on(target, vec![source]).unwrap();
-    let mut bus = Bus::from_graph(bus::Mode::Strict, graph).unwrap();
+    let mut bus = Bus::from_graph(bus::Mode::Strict, graph).unwrap().shared;
     assert_eq!(
         bus.changed_deadlines(0).collect::<Vec<_>>(),
         vec![(source, None), (target, None)]
@@ -465,11 +492,11 @@ fn pausing_inside_a_quantum_preserves_multicore_interleaving() {
 #[test]
 fn mprofile_systick_wakes_wfi_and_executes_a_real_exception_handler() {
     use factory::*;
-    let run = |quantum| {
+    let run = |backend, quantum| {
         let graph = Graph {
             decoders: vec![],
             processors: vec![Processor {
-                cpu_backend: Default::default(),
+                cpu_backend: backend,
                 model: Model::CortexM4,
                 registers: vec![],
                 released: true,
@@ -540,11 +567,23 @@ fn mprofile_systick_wakes_wfi_and_executes_a_real_exception_handler() {
         assert_eq!(saved, board.state());
         (saved["instructions"].clone(), saved["mprofile"].clone())
     };
-    assert_eq!(run(8), run(64));
+    let reference = run(fujimod_catalog_configuration::RunCpuBackend::Unicorn, 8);
+    for backend in mprofile::test_backends() {
+        assert_eq!(run(backend, 8), reference, "{backend:?}");
+        assert_eq!(run(backend, 64), reference, "{backend:?}");
+    }
 }
 
 #[test]
 fn device_reset_cancels_a_released_mprofile_timer_deadline() {
+    for backend in mprofile::test_backends() {
+        check_device_reset_cancels_a_released_mprofile_timer_deadline(backend);
+    }
+}
+
+fn check_device_reset_cancels_a_released_mprofile_timer_deadline(
+    backend: fujimod_catalog_configuration::RunCpuBackend,
+) {
     use factory::*;
     struct ResetAtDeadline(bool);
     impl Device for ResetAtDeadline {
@@ -566,7 +605,7 @@ fn device_reset_cancels_a_released_mprofile_timer_deadline() {
     let graph = Graph {
         decoders: vec![],
         processors: vec![Processor {
-            cpu_backend: Default::default(),
+            cpu_backend: backend,
             model: Model::CortexM4,
             registers: vec![],
             released: true,
@@ -1054,6 +1093,24 @@ fn rprofile_thumb_resumes_after_irq_return_and_a_host_pause() {
             .unwrap()
             > 1
     );
+}
+
+/// The host scene a board is given reaches its devices through their context; a board
+/// given none leaves them on the flat stand-in.
+#[test]
+fn a_board_gives_its_devices_its_host_scene() {
+    let (mut board, _) =
+        build_rprofile_with_inputs(bus::Mode::Strict, true, Some(Default::default()));
+    let scene = |board: &mut Board| {
+        board
+            .device_input::<Timer, _>(0, |_, cx| Ok(cx.host_scene()))
+            .unwrap()
+    };
+    assert!(scene(&mut board).is_none());
+    let slot: fujimod_emulator_devices::HostSceneSlot = std::sync::Arc::new(17u32);
+    board.install_host_scene(slot.clone());
+    assert!(std::sync::Arc::ptr_eq(&scene(&mut board).unwrap(), &slot));
+    assert!(std::sync::Arc::ptr_eq(&board.host_scene().unwrap(), &slot));
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! memory windows and maps), a GICv2 at the processors' configuration base,
 //! and every device the definition selects.
 use super::{Definition, definition::TimerLayout, device_build, devices::Connected, memory};
-use fujimod_catalog_configuration::RunEngine;
+use fujimod_catalog_configuration::{RunCpuBackend, RunEngine};
 use fujimod_emulator::board::{
     InterruptMap, InterruptRegisters, armv7a,
     bus::{Bus, Mode},
@@ -21,11 +21,41 @@ const CYCLES_PER_TICK: u64 = 64;
 /// Register window of the XP4 interval timer.
 const TIMER_WINDOW: u64 = 0x50;
 
+/// Owned SPI peers to attach by controller base, separate from serializable board inputs.
+pub type OwnedSpiInputs = Vec<(u64, Box<dyn fujimod_emulator_xp4_io::spi::Input>)>;
+
 /// Build the XP4 board as a shared session. `graph` holds the processors
 /// and memory the run selected, its instruction rate per core; the
 /// definition's devices join it on the board bus. `record` is the
 /// definition the session reports.
 pub fn build(
+    graph: factory::Graph,
+    definition: Definition,
+    storage_image: Option<Vec<u8>>,
+    card_files: Vec<(String, Vec<u8>)>,
+    card_media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
+    mode: Mode,
+    engine: RunEngine,
+    record: serde_json::Value,
+    device_space: DeviceSpace,
+) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
+    build_with_spi_inputs(
+        graph,
+        definition,
+        storage_image,
+        card_files,
+        card_media,
+        mode,
+        engine,
+        record,
+        device_space,
+        Vec::new(),
+    )
+}
+
+/// Build a session with caller-owned SPI peers. A peer's base must not also
+/// be declared by the definition. The ordinary SPI and DMA paths own it.
+pub fn build_with_spi_inputs(
     mut graph: factory::Graph,
     mut definition: Definition,
     storage_image: Option<Vec<u8>>,
@@ -35,6 +65,7 @@ pub fn build(
     engine: RunEngine,
     record: serde_json::Value,
     device_space: DeviceSpace,
+    spi_inputs: OwnedSpiInputs,
 ) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
     let cores = graph.processors.len();
     if cores != definition.cores || !(1..=4).contains(&cores) {
@@ -44,6 +75,7 @@ pub fn build(
         .cbar
         .ok_or("XP4 requires an explicit configuration base")?;
     let gic_initial = definition.gic_initial.take();
+    let parallel_windows = definition.parallel_windows;
     let memory = memory::allocate(
         std::mem::take(&mut definition.memory_regions),
         definition.ram_size,
@@ -91,13 +123,30 @@ pub fn build(
             }
         };
     let cache_sizes = definition.cache_sizes;
+    let bus_dram = definition
+        .bus_dram_limit
+        .map(|limit| (definition.ram_size as u64, limit));
     let coherence = definition.coherent_ranges.take();
     let dials = definition
         .countdown_dials
         .iter()
-        .map(|dial| (dial.name.clone(), dial.channel))
+        .map(|dial| (dial.name.clone(), DialRoute::Countdown(dial.channel)))
+        .chain(
+            definition
+                .adc_dials
+                .iter()
+                .enumerate()
+                .map(|(index, dial)| (dial.name.clone(), DialRoute::Adc(index))),
+        )
         .collect();
-    let built = device_build::build(definition, &memory, storage_image, card_files, card_media)?;
+    let built = device_build::build(
+        definition,
+        &memory,
+        storage_image,
+        card_files,
+        card_media,
+        spi_inputs,
+    )?;
     // Serial-flash execution is served by the controller's execute-in-place
     // pages, so the views the old engine mapped are not needed here.
     // The XP4 physical map is the identity on every core: each device
@@ -140,6 +189,42 @@ pub fn build(
         ));
     }
     windows.extend(fixed);
+    // DRAM the bus masters address above the processors' DRAM space, where
+    // the physical map holds no device or memory. No processor maps it. One
+    // backing holds every span; it sits above the bus limit, so it does not
+    // alias the on-chip memories that share these bus addresses.
+    let bus_spans = match bus_dram {
+        Some((start, limit)) => {
+            let occupied: Vec<(u64, u64)> = graph
+                .ram
+                .iter()
+                .map(|ram| (ram.base, ram.base + ram.size as u64))
+                .chain(windows.iter().copied())
+                .collect();
+            let spans = bus_dram_spans(start, limit, &occupied)?;
+            let mut physical = limit;
+            for &(address, end) in &spans {
+                let size =
+                    usize::try_from(end - address).map_err(|_| "XP4 bus DRAM exceeds the host")?;
+                graph
+                    .dma_mappings
+                    .push(fujimod_emulator::board::memory::BusMapping {
+                        address,
+                        physical,
+                        size,
+                        permissions: 3,
+                    });
+                physical += size as u64;
+            }
+            if physical > limit {
+                let size = usize::try_from(physical - limit)
+                    .map_err(|_| "XP4 bus DRAM exceeds the host")?;
+                graph.ram.push(factory::Ram { base: limit, size });
+            }
+            spans
+        }
+        None => Vec::new(),
+    };
     if device_space == DeviceSpace::Undeclared && mode == Mode::Discovery {
         // Every page outside memory and the declared windows is hardware the
         // discovery bus has yet to learn.
@@ -148,6 +233,7 @@ pub fn build(
             .iter()
             .map(|ram| (ram.base, ram.base + ram.size as u64))
             .chain(windows.iter().copied())
+            .chain(bus_spans.iter().copied())
             .map(|(lo, hi)| (lo & !0xfff, (hi + 0xfff) & !0xfff))
             .collect();
         used.sort_unstable();
@@ -198,9 +284,19 @@ pub fn build(
             cpu_interface: u64::from(cbar) + 0x2000,
         },
     };
+    let mut factory_options = factory::Options::new(engine).with_coherent_ranges(coherence);
+    if let Some(ticks) = parallel_windows
+        && graph.supports_parallel_windows()
+    {
+        factory_options = factory_options.with_parallel_windows(ticks)?;
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            factory_options = factory_options.with_overlapping_settlement(true);
+        }
+    }
     let mut board = graph.build(
-        factory::Options::new(engine).with_coherent_ranges(coherence),
-        Bus::from_graph(mode, devices)?,
+        factory_options,
+        Bus::from_graph(mode, devices)?.shared,
         Some(interrupts),
     )?;
     for core in 0..cores {
@@ -226,7 +322,13 @@ pub fn build(
         window_action: None,
         recording_frames: Default::default(),
     };
-    Ok((session, Inputs { dials }))
+    Ok((
+        session,
+        Inputs {
+            dials,
+            aperture_ring: built.aperture_ring,
+        },
+    ))
 }
 
 /// Build the XP4 board from its definition alone: its cores start from
@@ -240,6 +342,25 @@ pub fn from_definition(
     card_media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
     engine: RunEngine,
 ) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
+    from_definition_with_spi_inputs(
+        definition,
+        storage_image,
+        card_files,
+        card_media,
+        engine,
+        Vec::new(),
+    )
+}
+
+/// Build a bare-definition session with caller-owned SPI peers.
+pub fn from_definition_with_spi_inputs(
+    definition: Definition,
+    storage_image: Option<Vec<u8>>,
+    card_files: Vec<(String, Vec<u8>)>,
+    card_media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
+    engine: RunEngine,
+    spi_inputs: OwnedSpiInputs,
+) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
     let cores = definition.cores;
     if definition.initial_registers.len() > cores {
         return Err("XP4 initial registers name more cores than the definition".into());
@@ -251,10 +372,21 @@ pub fn from_definition(
             .iter()
             .map(|r| (r.base, r.size, r.permissions)),
     );
+    let cpu_backend = definition.cpu_backend.unwrap_or_else(|| {
+        if factory::dynarmic_available()
+            && engine == RunEngine::Unicorn
+            && !definition.discovery
+            && definition.coherent_ranges.is_none()
+        {
+            RunCpuBackend::Dynarmic
+        } else {
+            RunCpuBackend::Unicorn
+        }
+    });
     let graph = factory::Graph {
         processors: (0..cores)
             .map(|core| factory::Processor {
-                cpu_backend: Default::default(),
+                cpu_backend,
                 model: fujimod_emulator_cpu::Model::CortexA7,
                 registers: definition
                     .initial_registers
@@ -299,7 +431,7 @@ pub fn from_definition(
     };
     let record =
         serde_json::json!({"cores": cores, "ram_size": definition.ram_size, "mode": mode.name()});
-    build(
+    build_with_spi_inputs(
         graph,
         definition,
         storage_image,
@@ -309,7 +441,37 @@ pub fn from_definition(
         engine,
         record,
         DeviceSpace::Undeclared,
+        spi_inputs,
     )
+}
+
+/// The whole pages of `[start, limit)` outside every `occupied` range, in
+/// address order.
+fn bus_dram_spans(
+    start: u64,
+    limit: u64,
+    occupied: &[(u64, u64)],
+) -> Result<Vec<(u64, u64)>, String> {
+    if limit <= start || !start.is_multiple_of(0x1000) || !limit.is_multiple_of(0x1000) {
+        return Err(format!(
+            "XP4 bus DRAM limit {limit:#x} must be page-aligned and above the DRAM size {start:#x}"
+        ));
+    }
+    let mut taken: Vec<(u64, u64)> = occupied
+        .iter()
+        .filter(|&&(lo, hi)| lo < limit && start < hi)
+        .map(|&(lo, hi)| (lo & !0xfff, hi.saturating_add(0xfff) & !0xfff))
+        .collect();
+    taken.sort_unstable();
+    let mut spans = Vec::new();
+    let mut next = start;
+    for (lo, hi) in taken.into_iter().chain([(limit, limit)]) {
+        if next < lo.min(limit) {
+            spans.push((next, lo.min(limit)));
+        }
+        next = next.max(hi);
+    }
+    Ok(spans)
 }
 
 /// Whether the board's processor blocks are declared. A bare definition
@@ -446,6 +608,9 @@ impl<M: TimerModel> Timers<M> {
 impl<M: TimerModel> Device for Timers<M> {
     fn name(&self) -> &'static str {
         M::NAME
+    }
+    fn future_deadline_is_stable(&self) -> bool {
+        true
     }
     fn projected_value_until(
         &self,
@@ -602,25 +767,46 @@ pub fn card_medium(
 }
 
 /// External XP4 inputs the shared session's generic inputs do not name: the
-/// command dials of the countdown timers, the USB cable with its condition
+/// command dials, the lens aperture ring, the USB cable with its condition
 /// strap and the DWC3 host transactions, single ADC channels, GPIO pins and
 /// the touch panel.
 pub struct Inputs {
-    /// Countdown-timer channel of each named command dial.
-    dials: std::collections::BTreeMap<String, usize>,
+    /// Where each named command dial's edges go.
+    dials: std::collections::BTreeMap<String, DialRoute>,
+    aperture_ring: Option<fujimod_emulator_xp4_io::lens_link::LensLink>,
+}
+
+/// The model that takes a command dial's edges.
+#[derive(Clone, Copy)]
+enum DialRoute {
+    /// Count inputs of a countdown-timer channel.
+    Countdown(usize),
+    /// Two ADC channels: the index among the ADC's wired dials.
+    Adc(usize),
 }
 
 type Dwc3 = Connected<fujimod_emulator_ip::usb::dwc3::Dwc3>;
 type Session = fujimod_emulator_session::Session;
 
 impl Inputs {
+    /// Move the mounted lens's aperture ring (0 for Auto, 1 and above for manual stops).
+    pub fn set_lens_aperture_ring(&self, ring: u16) -> Result<(), String> {
+        self.aperture_ring
+            .as_ref()
+            .ok_or("Board has no XP4 lens link")?
+            .set_aperture_ring(ring)
+    }
+
     /// Queue `edges` detent edges on a named command dial.
     pub fn turn_dial(&self, session: &mut Session, name: &str, edges: i32) -> Result<(), String> {
-        let channel = *self
+        match *self
             .dials
             .get(name)
-            .ok_or_else(|| format!("No XP4 command dial named {name}"))?;
-        turn_countdown_dial(session, channel, edges)
+            .ok_or_else(|| format!("No XP4 command dial named {name}"))?
+        {
+            DialRoute::Countdown(channel) => turn_countdown_dial(session, channel, edges),
+            DialRoute::Adc(index) => turn_adc_dial(session, index, edges),
+        }
     }
     /// Set one external ADC channel (XP4 ADC or X-Processor Pro converter).
     pub fn set_adc_input(
@@ -727,10 +913,60 @@ pub fn turn_countdown_dial(
         })
 }
 
+/// Queue `edges` quadrature edges on the `index`th command dial wired to ADC channels.
+pub fn turn_adc_dial(session: &mut Session, index: usize, edges: i32) -> Result<(), String> {
+    use fujimod_emulator_xp4_io::adc::Adc;
+    let node = session.node("xp4-adc")?;
+    session
+        .board
+        .with_device_inputs::<Connected<Adc>, _>(node, |adc, now| {
+            adc.0
+                .lock()
+                .map_err(|_| "XP4 ADC lock poisoned")?
+                .dial_input(index)
+                .ok_or("Unwired XP4 ADC dial")?
+                .queue_edges(now, edges)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fujimod_emulator_devices::test_host::{TestHost, write};
+
+    /// The X-T4's DRAM above its 0xf0000000 processor space reaches the bus
+    /// around the flash window, the device pages and the on-chip memories;
+    /// partly covered pages stay with the device.
+    #[test]
+    fn bus_dram_spans_skip_every_device_and_memory_page() {
+        let occupied = [
+            (0, 0xf000_0000),
+            (0xf000_0000, 0xf800_0000),
+            (0xfa00_0010, 0xfa00_0020),
+            (0xff50_0000, 0xff50_5000),
+            (0xffff_1000, 0xffff_3000),
+            (0x1_2000_0000, 0x1_3000_0000),
+        ];
+        let spans = bus_dram_spans(0xf000_0000, 0x1_0000_0000, &occupied).unwrap();
+        assert_eq!(
+            spans,
+            [
+                (0xf800_0000, 0xfa00_0000),
+                (0xfa00_1000, 0xff50_0000),
+                (0xff50_5000, 0xffff_1000),
+                (0xffff_3000, 0x1_0000_0000),
+            ]
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|&(lo, hi)| lo <= 0xfc1f_6000 && 0xfdac_2000 <= hi)
+        );
+        assert_eq!(bus_dram_spans(0x1000, 0x8000, &[(0, 0x10000)]).unwrap(), []);
+        for (start, limit) in [(0x2000, 0x2000), (0x2000, 0x1000), (0x2000, 0x3004)] {
+            assert!(bus_dram_spans(start, limit, &[]).is_err());
+        }
+    }
 
     #[test]
     fn interval_count_read_without_advance_preserves_state_until_expiry() {

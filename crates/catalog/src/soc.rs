@@ -1,7 +1,6 @@
 //! Hardware parameters shared by application-profile SoC records.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Additional hardware parameters whose meaning depends on the processor family.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -14,13 +13,9 @@ use std::collections::BTreeMap;
     tsify(hashmap_as_object, missing_as_null)
 )]
 pub struct SocHardware {
-    /// Named hardware profiles, selected explicitly by a run preset.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(target_os = "emscripten")),
-        tsify(type = "Record<string, SocProfile>")
-    )]
-    pub profiles: BTreeMap<String, crate::profiles::SocProfile>,
+    /// Qualification of the declared processor cache capacities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_basis: Option<String>,
 }
 
 /// Hardware parameters for a SoC block, selected by its model tag.
@@ -88,6 +83,12 @@ pub enum BlockDevice {
         /// Video-plane packing, when specified.
         #[serde(default)]
         video_layout: Option<VideoLayout>,
+        /// Pixel order and alpha representation of converted OSD pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        converted_osd: Option<ConvertedOsd>,
+        /// Overlay-plane packing, when specified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay_layout: Option<OverlayLayout>,
         /// Pixel-clock ticks per pixel, when declared.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pixel_clock_ticks: Option<u64>,
@@ -684,6 +685,9 @@ pub enum BlockDevice {
     Renderer {
         /// Declared basis.
         basis: String,
+        /// Keep the renderer's RGBA8 words when reading back a linear pixmap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preserve_rgba8_pixmap_words: Option<bool>,
     },
     /// Imaging PHY page.
     ImagingPhy {
@@ -816,6 +820,10 @@ pub enum BlockDevice {
         /// Interrupt-enable word, when declared.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         irq_mask: Option<CompletionIrqMask>,
+        /// Pulse the interrupt line at each unmasked completion instead of holding it until
+        /// the acknowledgement: an edge-configured line whose driver has no acknowledge word.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        irq_pulse: bool,
         /// Ticks from start to completion.
         delay_ticks: u64,
         /// Declared basis.
@@ -844,6 +852,11 @@ pub enum BlockDevice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handshake: Option<CompletionHandshake>,
         /// Declared basis.
+        basis: String,
+    },
+    /// An independent write-only bank command word.
+    BankCommand {
+        /// Evidence for this device selection.
         basis: String,
     },
     /// Address that only discards reads.
@@ -1124,6 +1137,7 @@ impl BlockDevice {
                         | BlockDevice::InterprocessorMailbox { .. }
                         | BlockDevice::InputCapture { .. }
                         | BlockDevice::UnmodeledBusDrain { .. }
+                        | BlockDevice::BankCommand { .. }
                         | BlockDevice::RegisterStorage { .. }
                 )
                 | (
@@ -1257,6 +1271,21 @@ pub enum PictureLayout {
     Abgr8888Straight,
 }
 
+/// Pixel formats for a display controller's converted OSD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify)
+)]
+pub enum ConvertedOsd {
+    /// Blue, green, red and straight alpha, in memory order.
+    Bgra8888Straight,
+    /// Alpha, premultiplied blue, green and red, in memory order.
+    Abgr8888Premultiplied,
+}
+
 /// Video-plane pixel packing declared by a display controller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1267,6 +1296,20 @@ pub enum PictureLayout {
     tsify(hashmap_as_object, missing_as_null)
 )]
 pub enum VideoLayout {
+    /// Two luma samples followed by shared chroma samples.
+    Yycbcr422,
+}
+
+/// Overlay-plane pixel packing declared by a display controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub enum OverlayLayout {
     /// Two luma samples followed by shared chroma samples.
     Yycbcr422,
 }

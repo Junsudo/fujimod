@@ -27,14 +27,25 @@ struct Header<S, D, E> {
 impl Keyframe {
     /// Read execution counters from a portable archive without attaching it to a board.
     pub fn portable_metadata(encoded: &Encoded) -> Result<(u64, Vec<u64>), String> {
+        let header = Self::portable_header(encoded)?;
+        Ok((header.runtime.timeline.now(), header.runtime.instructions))
+    }
+
+    pub fn portable_policy(encoded: &Encoded) -> Result<ExecutionPolicy, String> {
+        Ok(Self::portable_header(encoded)?.runtime.execution_policy)
+    }
+
+    fn portable_header(
+        encoded: &Encoded,
+    ) -> Result<Header<Saved, decoder::Checkpoint, observe::Entries>, String> {
         let header: Header<Saved, decoder::Checkpoint, observe::Entries> = encoded.decode(KIND)?;
         if encoded.blobs().len() != header.processors + 1
-            || encoded.children().len() != 2
+            || !(2..=3).contains(&encoded.children().len())
             || header.processors != header.runtime.instructions.len()
         {
             return Err("snapshot processor or child count differs".into());
         }
-        Ok((header.runtime.timeline.now(), header.runtime.instructions))
+        Ok(header)
     }
 }
 impl Keyframe {
@@ -63,9 +74,13 @@ impl Keyframe {
             .map(|cpu| cpu.export().map(Into::into))
             .collect::<Result<Vec<_>, _>>()?;
         blobs.push(self.exclusive.export_checkpoint().into());
+        let mut children = vec![self.memory.export()?, self.devices.export()?];
+        if let Some(domain) = &self.domain {
+            children.push(domain.export()?);
+        }
         Ok(Encoded::encode(KIND, &header)?
             .with_blobs(blobs)
-            .with_children(vec![self.memory.export()?, self.devices.export()?]))
+            .with_children(children))
     }
 }
 impl Board {
@@ -82,7 +97,7 @@ impl Board {
         let n = self.cpus.len();
         if header.processors != n
             || encoded.blobs().len() != n + 1
-            || encoded.children().len() != 2
+            || encoded.children().len() != 2 + usize::from(state.domain.is_some())
             || header.hooks
                 != self
                     .hook_wiring()
@@ -138,7 +153,7 @@ impl Board {
         saved.timeline.validate_targets(state.bus.len(), n)?;
         for (profile, saved) in state.mprofile.iter().zip(&saved.mprofile) {
             match (profile, saved) {
-                (Some(profile), Some(saved)) => profile.validate_checkpoint(saved)?,
+                (Some(profile), Some(saved)) => profile.lock().validate_checkpoint(saved)?,
                 (None, None) => (),
                 _ => return Err("snapshot M-profile wiring differs".into()),
             }
@@ -160,6 +175,11 @@ impl Board {
         state.decoders.validate_checkpoint(&header.decoders)?;
         let memory = state.memory.import_checkpoint(&encoded.children()[0])?;
         let devices = state.bus.import_checkpoint(&encoded.children()[1])?;
+        let domain = state
+            .domain
+            .as_ref()
+            .map(|service| service.import_checkpoint(&encoded.children()[2]))
+            .transpose()?;
         let exclusive = state
             .exclusive
             .lock()
@@ -175,6 +195,7 @@ impl Board {
             owner: Rc::downgrade(&self.state),
             processors,
             devices,
+            domain,
             memory,
             decoders: header.decoders,
             exclusive,
@@ -279,7 +300,7 @@ pub(super) mod frames {
                         sequence: frame.sequence,
                         width: frame.width,
                         height: frame.height,
-                        rgba: frame.rgba.0,
+                        rgba: frame.rgba.0.into(),
                     },
                 ))
             })

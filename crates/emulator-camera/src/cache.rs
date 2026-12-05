@@ -3,9 +3,8 @@
 //!
 //! The key is everything that decides what a boot reaches: the firmware
 //! update, the resolved run configuration, the start, the SD card's files and
-//! options, the execution policy, the engine and this builder's version. A
-//! saved boot lives in `<state>/boot-cache/<firmware>/v<format>-<version>-<start>-<policy>-<engine>-<key>.snapshot.zst`;
-//! saving one removes the other keys of the same slot.
+//! options, the execution policy, the engine, the CPU backend and this builder's
+//! version. Saving a boot replaces older keys in its own execution slot.
 //!
 //! The cache holds at most `FUJIMOD_BOOT_CACHE_MAX` bytes (1 GiB by default).
 //! Saving past the limit deletes the least recently used saves first. Opening
@@ -15,13 +14,15 @@
 //! A saved boot is reused only when its checkpoint imports and restores into a
 //! freshly built session and the session still reports REC. Anything else
 //! boots the camera and replaces the entry.
-use crate::{Flash, Library, OpenError, Opened, Request, Stage, Start, StateDir};
-use fujimod_catalog_configuration::RunEngine;
+use crate::{
+    CardContents, CardFile, Flash, Library, OpenError, Opened, Plan, Request, Stage, Start,
+    StateDir,
+};
+use fujimod_catalog_configuration::{RunCpuBackend, RunEngine};
 use fujimod_catalog_resolution::ResolvedConfiguration;
 use fujimod_emulator_boot as boot;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -68,29 +69,26 @@ fn prefix() -> String {
 /// One saved boot's place in the state directory.
 pub(crate) struct Key {
     directory: PathBuf,
-    /// Shared by every key of one firmware, start, policy and engine.
+    /// Shared by every key of one firmware, start, policy, engine and CPU backend.
     slot: String,
     file: String,
 }
 
 impl Key {
-    pub(crate) fn new(
-        state: &StateDir,
-        request: &Request,
-        resolved: &ResolvedConfiguration,
-    ) -> Result<Self, OpenError> {
+    pub(crate) fn new(state: &StateDir, request: &Request, plan: &Plan) -> Result<Self, OpenError> {
+        let resolved = &plan.resolved;
         let start = match &request.start {
             Start::Rom => "stock".to_owned(),
             Start::Held { combination } => format!("held-{combination}"),
             Start::Loader(_) => "loader".to_owned(),
         };
         let policy = request.policy.name();
-        let engine = engine_name(resolved);
+        let engine = execution_name(resolved);
         let slot = format!("{start}-{policy}-{engine}");
-        let key = identity(request, resolved)?;
+        let key = identity(request, plan)?;
         let file = format!("{}{slot}-{key}.snapshot.zst", prefix());
         Ok(Self {
-            directory: state.boot_cache().join(&request.firmware),
+            directory: state.boot_cache().join(&plan.firmware),
             slot,
             file,
         })
@@ -115,7 +113,7 @@ impl Key {
 pub(crate) fn restore(
     library: &Library,
     request: &Request,
-    resolved: &ResolvedConfiguration,
+    plan: &Plan,
     key: &Key,
 ) -> Result<Option<Opened>, OpenError> {
     clean(&key.directory);
@@ -127,7 +125,7 @@ pub(crate) fn restore(
     let Ok(bytes) = zstd::decode_all(stored.as_slice()) else {
         return Ok(None);
     };
-    let mut opened = crate::open::construct(library, request.clone(), resolved.clone())?;
+    let mut opened = crate::open::construct(library, request.clone(), plan.clone())?;
     let restored = opened
         .session()
         .import_snapshot(&bytes)
@@ -255,14 +253,18 @@ fn saved(directory: &Path) -> Vec<Save> {
 }
 
 /// The engine a boot runs, from the request's override or the configuration.
-fn engine_name(resolved: &ResolvedConfiguration) -> String {
-    match resolved
+fn execution_name(resolved: &ResolvedConfiguration) -> String {
+    let engine = match resolved
         .configuration
         .execution
         .map(|execution| execution.engine)
     {
         Some(engine) => name(engine),
         None => "none".into(),
+    };
+    match fujimod_emulator_boot::cpu_backend(resolved) {
+        RunCpuBackend::Unicorn => engine,
+        RunCpuBackend::Dynarmic => format!("dynarmic-{engine}"),
     }
 }
 
@@ -275,7 +277,8 @@ fn name(engine: RunEngine) -> String {
 }
 
 /// Hash the inputs that decide what the boot reaches.
-fn identity(request: &Request, resolved: &ResolvedConfiguration) -> Result<String, OpenError> {
+fn identity(request: &Request, plan: &Plan) -> Result<String, OpenError> {
+    let resolved = &plan.resolved;
     let mut hash = Sha256::new();
     let mut part = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_le_bytes());
@@ -284,7 +287,7 @@ fn identity(request: &Request, resolved: &ResolvedConfiguration) -> Result<Strin
     part(b"fujimod-emulator-camera boot cache");
     part(env!("CARGO_PKG_VERSION").as_bytes());
     part(&FORMAT.to_le_bytes());
-    part(request.firmware.as_bytes());
+    part(plan.firmware.as_bytes());
     let firmware = &resolved.reference.firmware;
     part(
         firmware
@@ -307,13 +310,13 @@ fn identity(request: &Request, resolved: &ResolvedConfiguration) -> Result<Strin
         part(b"overlay");
         part(overlay.as_bytes());
     }
-    for (name, value) in &request.camera_settings {
+    for (name, value) in &request.settings {
         part(b"camera-setting");
         part(name.as_bytes());
         part(value.as_bytes());
     }
     part(request.policy.name().as_bytes());
-    part(engine_name(resolved).as_bytes());
+    part(execution_name(resolved).as_bytes());
     match &request.face_result_profile {
         Some(profile) => {
             part(b"face-result-profile");
@@ -349,39 +352,110 @@ fn identity(request: &Request, resolved: &ResolvedConfiguration) -> Result<Strin
         }
         None => part(b"catalog-nand"),
     }
-    part(&[request.card.present as u8, request.card.protected as u8]);
-    match request.card.transfer_ticks {
-        Some(ticks) => {
-            part(b"transfer-ticks");
-            part(&ticks.to_le_bytes());
-        }
-        None => part(b"catalog-transfer-ticks"),
+    if let Some(seconds) = request.clock_seconds_2000 {
+        part(b"clock");
+        part(&seconds.to_le_bytes());
     }
-    if let Some(layout) = &request.card.layout {
-        part(b"card-layout");
-        let bytes = serde_json::to_vec(layout)
-            .map_err(|failure| OpenError::at(Stage::BootRom, format!("card layout: {failure}")))?;
-        part(&bytes);
-    }
-    if let Some(fault) = &request.card.initialization_fault {
-        part(b"card-initialization-fault");
-        let bytes = serde_json::to_vec(fault).map_err(|failure| {
-            OpenError::at(
-                Stage::BootRom,
-                format!("card initialization fault: {failure}"),
-            )
+    if let Some(scene) = &request.scene {
+        part(b"scene");
+        let bytes = std::fs::read(scene).map_err(|failure| {
+            OpenError::at(Stage::BootRom, format!("{}: {failure}", scene.display()))
         })?;
-        part(&bytes);
+        part(&Sha256::digest(&bytes));
     }
-    let card: BTreeMap<&str, &[u8]> = request
-        .card
-        .files
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
-    for (name, bytes) in card {
-        part(name.as_bytes());
-        part(bytes);
+    // A boot to REC writes the picture into the camera's memory, so a picture
+    // the request names is part of the saved boot's inputs. A request that
+    // names none shows the flat stand-in, which the key's absence of a picture
+    // part records.
+    if let Some(picture) = &request.picture {
+        use fujimod_emulator_session::ScenePicture;
+        part(b"picture");
+        match picture {
+            ScenePicture::Flat => part(b"flat"),
+            ScenePicture::Bars => part(b"bars"),
+            ScenePicture::Live(source) => {
+                part(b"live");
+                part(source.as_bytes());
+            }
+            ScenePicture::Bmp(file) => {
+                let bytes = std::fs::read(file).map_err(|failure| {
+                    OpenError::at(Stage::BootRom, format!("{}: {failure}", file.display()))
+                })?;
+                part(b"bmp");
+                part(&Sha256::digest(&bytes));
+            }
+            ScenePicture::BmpBytes(bytes) => {
+                part(b"bmp");
+                part(&Sha256::digest(bytes));
+            }
+        }
+    }
+    if let Some(stops) = request.picture_ev {
+        part(b"picture_ev");
+        part(&stops.to_bits().to_le_bytes());
+    }
+    if let Some(focus) = request.picture_focus {
+        part(b"picture_focus");
+        part(format!("{focus:?}").as_bytes());
+    }
+    for (slot, card) in [
+        ("sd_card", Some(request.cards.first())),
+        ("sd_card_2", request.cards.sd_card_2.clone()),
+        ("cfexpress_card", request.cards.cfexpress_card.clone()),
+    ] {
+        let Some(card) = card else { continue };
+        part(slot.as_bytes());
+        part(&[card.present as u8, card.write_protected as u8]);
+        match card.transfer_ticks {
+            Some(ticks) => {
+                part(b"transfer-ticks");
+                part(&ticks.to_le_bytes());
+            }
+            None => part(b"catalog-transfer-ticks"),
+        }
+        if let Some(layout) = &card.layout {
+            part(b"card-layout");
+            let bytes = serde_json::to_vec(layout).map_err(|failure| {
+                OpenError::at(Stage::BootRom, format!("card layout: {failure}"))
+            })?;
+            part(&bytes);
+        }
+        if let Some(fault) = &card.initialization_fault {
+            part(b"card-initialization-fault");
+            let bytes = serde_json::to_vec(fault).map_err(|failure| {
+                OpenError::at(
+                    Stage::BootRom,
+                    format!("card initialization fault: {failure}"),
+                )
+            })?;
+            part(&bytes);
+        }
+        match &card.contents {
+            CardContents::Image(path) => {
+                part(b"card-image");
+                let bytes = std::fs::read(path).map_err(|failure| {
+                    OpenError::at(Stage::BootRom, format!("{}: {failure}", path.display()))
+                })?;
+                part(&Sha256::digest(&bytes));
+            }
+            CardContents::Files(files) => {
+                for (name, file) in files {
+                    part(name.as_bytes());
+                    match file {
+                        CardFile::Bytes(bytes) => part(bytes),
+                        CardFile::Source(path) => {
+                            let bytes = std::fs::read(path).map_err(|failure| {
+                                OpenError::at(
+                                    Stage::BootRom,
+                                    format!("{}: {failure}", path.display()),
+                                )
+                            })?;
+                            part(&bytes);
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(format!("{:x}", hash.finalize())[..16].to_owned())
 }
@@ -389,6 +463,41 @@ fn identity(request: &Request, resolved: &ResolvedConfiguration) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_cache_slots_distinguish_cpu_backends() {
+        let state = StateDir::at("state");
+        let library = Library::without_directory().unwrap();
+        let mut request = Request::new("x70", crate::FirmwareChoice::Named("x70-110".into()));
+        let mut key = |backend| {
+            request.cpu_backend = Some(backend);
+            let plan = crate::plan(&library, &request).unwrap();
+            Key::new(&state, &request, &plan).unwrap()
+        };
+        let unicorn = key(RunCpuBackend::Unicorn);
+        let dynarmic = key(RunCpuBackend::Dynarmic);
+        assert_ne!(unicorn.path(), dynarmic.path());
+        assert!(!unicorn.supersedes(&dynarmic.file));
+        assert!(!dynarmic.supersedes(&unicorn.file));
+    }
+
+    #[test]
+    fn xp5_cache_key_uses_the_selected_companion_backend() {
+        let state = StateDir::at("state");
+        let library = Library::without_directory().unwrap();
+        let mut request = Request::new("xt5", crate::FirmwareChoice::Named("xt5-431".into()));
+        request.engine = Some(RunEngine::Unicorn);
+        let mut key = |backend| {
+            request.cpu_backend = backend;
+            let plan = crate::plan(&library, &request).unwrap();
+            let selected = fujimod_emulator_boot::cpu_backend(&plan.resolved);
+            (Key::new(&state, &request, &plan).unwrap(), selected)
+        };
+        let (default, backend) = key(None);
+        let (unicorn, explicit) = key(Some(RunCpuBackend::Unicorn));
+        assert_eq!(explicit, RunCpuBackend::Unicorn);
+        assert_eq!(default.path() == unicorn.path(), backend == explicit);
+    }
 
     fn directory(name: &str) -> PathBuf {
         let path =

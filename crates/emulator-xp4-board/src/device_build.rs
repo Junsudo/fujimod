@@ -5,6 +5,7 @@ use super::*;
 /// The devices and the serial-flash views the processors map.
 pub(crate) struct Built {
     pub devices: Option<devices::Devices>,
+    pub aperture_ring: Option<fujimod_emulator_xp4_io::lens_link::LensLink>,
 }
 
 /// Build the definition's devices. `memory` holds the declared memory
@@ -15,6 +16,7 @@ pub(crate) fn build(
     storage_image: Option<Vec<u8>>,
     card_files: Vec<(String, Vec<u8>)>,
     card_media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
+    spi_inputs_owned: super::shared::OwnedSpiInputs,
 ) -> Result<Built, String> {
     let Definition {
         discovery,
@@ -32,6 +34,7 @@ pub(crate) fn build(
         storage_dma_routes,
         spi_inputs,
         control_requests,
+        bank_command_registers,
         request_acknowledgment_ticks,
         xp4_functional_system_control,
         storage_geometry,
@@ -71,17 +74,24 @@ pub(crate) fn build(
         dmp,
         adc,
         gpio,
+        gpio_pad_readback,
         gpio_base,
-        gpio_interrupts,
+        mut gpio_interrupts,
         temperature,
         power_spi,
         power_spi_command_output,
         power_spi_bank_inputs,
         power_spi_eye_commit,
         stabilizer_link,
+        xp4_lens_link,
         checksum_power_spi,
+        checksum_power_alarm,
+        checksum_power_rules,
         imaging,
         imaging_frame_start_pulse,
+        imaging_frame_timing,
+        sensor_single_read_descriptor,
+        imaging_still_scene,
         movdc,
         movdc_packed10,
         sd_clocks,
@@ -89,6 +99,7 @@ pub(crate) fn build(
         register_banks,
         countdown_timers,
         countdown_dials,
+        adc_dials,
         jpeg_encoder,
         jpeg_decoder,
         still_engines,
@@ -479,12 +490,29 @@ pub(crate) fn build(
         return Err("X-Processor Pro battery gauge shares its serial port".to_owned());
     }
     if let Some((inputs, sample_ticks)) = adc {
-        devices
-            .get_or_insert_with(devices::Devices::empty)
-            .adc(inputs, sample_ticks)?;
+        devices.get_or_insert_with(devices::Devices::empty).adc(
+            inputs,
+            sample_ticks,
+            &adc_dials,
+        )?;
+    } else if !adc_dials.is_empty() {
+        return Err("XP4 ADC dials require the ADC".into());
+    }
+    if sensor_single_read_descriptor && imaging.is_none() {
+        return Err("Sensor single-read descriptor requires the imaging wiring".into());
     }
     if imaging_frame_start_pulse.is_some() && imaging.is_none() {
         return Err("An imaging frame start pulse requires the imaging wiring".into());
+    }
+    if imaging_frame_timing.is_some() && imaging.is_none() {
+        return Err("Imaging frame timing requires the imaging wiring".into());
+    }
+    let frame_timing = imaging_frame_timing.map(|t| t.generator()).transpose()?;
+    if imaging_still_scene.is_some() && imaging.is_none() {
+        return Err("An imaging still scene requires the imaging wiring".into());
+    }
+    if still_engines.iter().any(|e| e.raw_from_sensor) && imaging_still_scene.is_none() {
+        return Err("A RECC raw_from_sensor requires the imaging still scene".into());
     }
     if let Some((map, timing, gates, ibuf)) = imaging {
         // The statistics banks are guest memory when a declared memory
@@ -503,6 +531,9 @@ pub(crate) fn build(
                 ibuf,
                 statistics_in_memory,
                 imaging_frame_start_pulse,
+                frame_timing,
+                imaging_still_scene,
+                sensor_single_read_descriptor,
             )?;
     }
     if !movdc.is_empty() {
@@ -517,23 +548,28 @@ pub(crate) fn build(
             .get_or_insert_with(devices::Devices::empty)
             .dmp(base, irq)?;
     }
-    for (base, pixel_ticks, first, second, layout, video) in lcdc {
+    for (base, pixel_ticks, first, second, layout, video, overlay) in lcdc {
         devices.get_or_insert_with(devices::Devices::empty).lcdc(
             base,
             pixel_ticks,
             [first, second],
             layout.as_deref(),
             video.as_deref(),
+            overlay.as_deref(),
         )?;
+    }
+    if let Some(lens) = &xp4_lens_link {
+        gpio_interrupts.push(lens.ready);
     }
     if let Some(inputs) = gpio {
         devices.get_or_insert_with(devices::Devices::empty).gpio(
             gpio_base.unwrap_or(0xfff41000),
             inputs,
             gpio_interrupts,
+            gpio_pad_readback,
         )?;
-    } else if !gpio_interrupts.is_empty() {
-        return Err("GPIO interrupts require GPIO wiring".into());
+    } else if !gpio_interrupts.is_empty() || gpio_pad_readback.is_some() {
+        return Err("GPIO interrupts or pad readback require GPIO wiring".into());
     }
     if let Some(keys) = xpp_key_lines {
         let lines = external_lines
@@ -574,6 +610,12 @@ pub(crate) fn build(
                 power_spi_eye_commit,
             )?;
     }
+    if checksum_power_alarm.is_some() && checksum_power_spi.is_none() {
+        return Err("A power alarm requires the checksum power SPI peer".into());
+    }
+    if checksum_power_rules.is_some() && checksum_power_spi.is_none() {
+        return Err("Power peer rules require the checksum power SPI peer".into());
+    }
     if let Some((base, idle, port, pin, high, inputs, disable_writes, rtc, retained_registers)) =
         checksum_power_spi
     {
@@ -589,6 +631,8 @@ pub(crate) fn build(
                 disable_writes,
                 rtc,
                 retained_registers,
+                checksum_power_alarm,
+                checksum_power_rules,
             )?;
     }
     if let Some(config) = stabilizer_link {
@@ -596,10 +640,22 @@ pub(crate) fn build(
             .get_or_insert_with(devices::Devices::empty)
             .stabilizer_link(config)?;
     }
+    let aperture_ring = xp4_lens_link
+        .map(|config| {
+            devices
+                .get_or_insert_with(devices::Devices::empty)
+                .xp4_lens_link(config)
+        })
+        .transpose()?;
     for (base, miso) in spi_inputs {
         devices
             .get_or_insert_with(devices::Devices::empty)
             .spi(base, miso)?;
+    }
+    for (base, input) in spi_inputs_owned {
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .spi_input(base, input)?;
     }
     if let Some(config) = xp4_functional_system_control {
         devices
@@ -610,6 +666,11 @@ pub(crate) fn build(
         devices
             .get_or_insert_with(devices::Devices::empty)
             .requests(control_requests)?;
+    }
+    if !bank_command_registers.is_empty() {
+        devices
+            .get_or_insert_with(devices::Devices::empty)
+            .bank_control(bank_command_registers)?;
     }
     if !sd_clocks.is_empty() {
         if sd_clocks.iter().any(|(address, ticks)| {
@@ -742,5 +803,8 @@ pub(crate) fn build(
             .get_or_insert_with(devices::Devices::empty)
             .request_acknowledgment(ticks)?;
     }
-    Ok(Built { devices })
+    Ok(Built {
+        devices,
+        aperture_ring,
+    })
 }

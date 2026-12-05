@@ -11,6 +11,13 @@ fn reference_camera() -> PathBuf {
 }
 
 #[test]
+#[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+fn xp4_camera_requests_use_application_startup() {
+    let resolved = ResolvedConfiguration::bundled("xt3-511").unwrap();
+    assert_eq!(startup_path(&resolved).unwrap(), StartupPath::Application);
+}
+
+#[test]
 fn clock_override_updates_the_device_clock_and_requires_one_rtc() {
     let mut plan = json!({"nodes":[{"endpoint":{"clock":{
         "initial_seconds": 0, "maximum_seconds": u32::MAX,
@@ -28,7 +35,7 @@ fn clock_override_updates_the_device_clock_and_requires_one_rtc() {
 }
 
 fn exr2_inputs(resolved: &mut ResolvedConfiguration) -> &mut Exr2RunInputs {
-    match resolved.configuration.inputs.as_mut().unwrap() {
+    match resolved.inputs.as_mut().unwrap() {
         RunInputs::Exr2(inputs) => inputs,
         RunInputs::Xp4(_) | RunInputs::Xp5(_) => panic!("unexpected input model"),
     }
@@ -66,6 +73,35 @@ fn startup_presentation_uses_active_outputs_and_rejects_inactive_buffers() {
     state["instances"][1]["graphics"][0]["channels"][0]["enabled"] = json!(true);
     state["instances"][1]["graphics"][0]["channels"][0]["configured"] = json!(false);
     assert!(presented_instances(&state).is_empty());
+}
+
+#[test]
+fn x70_movie_start_reaches_the_avc_codec_and_isp_diagnostics() {
+    let prepared = prepare("x70-110-rec", &[]).unwrap();
+    // Stock movie start writes the AVC codec at 0xfff60c00, reads output
+    // register 0xd0 (PC 0x11fa274) and statistics global register 0x58.
+    for core in [0, 1] {
+        assert!(
+            prepared.execution_value["peripherals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["core"] == core
+                    && p["address"].as_u64().unwrap() <= 0xfff6_0c00
+                    && 0xfff6_0c00 < p["address"].as_u64().unwrap() + p["size"].as_u64().unwrap()),
+            "core{core} maps no AVC codec page"
+        );
+    }
+    for output in ["image_output_0", "image_output_1"] {
+        assert_eq!(
+            model(&prepared, output)["options"]["diagnostic_reads"],
+            true
+        );
+    }
+    assert_eq!(
+        model(&prepared, "statistics")["options"]["diagnostic_reads"],
+        true
+    );
 }
 
 #[test]
@@ -172,7 +208,7 @@ fn checked_run_configuration_selects_runtime_and_supplies_scene_and_quantum() {
     assert_eq!(json["overlays"], serde_json::json!([]));
     assert_eq!(json["resolved"]["reference"]["body"]["id"], "x70");
     assert!(json["inputs"]["mcu"]["route"].is_number());
-    let settings = &json["resolved"]["configuration"]["inputs"]["settings"];
+    let settings = &json["resolved"]["inputs"]["settings"];
     assert_eq!(settings["camera"], "reference");
     assert_eq!(settings["requested"]["setup"], "done");
 }
@@ -206,11 +242,11 @@ fn rec_configuration_starts_with_manual_lever_and_normal_lcd() {
 #[test]
 fn unsupported_run_configuration_start_is_refused_and_usb_overlay_is_applied() {
     let mut resolved = ResolvedConfiguration::bundled("x70-110-rec").unwrap();
-    resolved.configuration.start = RunStart::Loader;
+    resolved.start = RunStart::Loader;
     assert!(prepared(resolved).err().unwrap().contains("loader-start"));
 
     let mut resolved = ResolvedConfiguration::bundled("x70-110-rec").unwrap();
-    resolved.configuration.start = RunStart::SdCard;
+    resolved.start = RunStart::SdCard;
     assert!(prepared(resolved).err().unwrap().contains("SD-card-start"));
 
     for (purpose, expected) in [
@@ -225,7 +261,7 @@ fn unsupported_run_configuration_start_is_refused_and_usb_overlay_is_applied() {
     }
 
     let mut resolved = ResolvedConfiguration::bundled("x70-110-rec").unwrap();
-    resolved.configuration.inputs = None;
+    resolved.inputs = None;
     assert!(
         prepared(resolved)
             .err()
@@ -770,7 +806,7 @@ fn browser_camera_overlay_declares_a_virtual_card_host_on_the_native_plan() {
     );
     let text = serde_json::to_string(&prepared.to_json()).unwrap();
     assert!(Prepared::from_json(&serde_json::from_str(&text).unwrap()).is_ok());
-    assert_eq!(prepared.resolved.configuration.start, RunStart::Rom);
+    assert_eq!(prepared.resolved.start, RunStart::Rom);
     let sd = model(&prepared, "sd");
     assert_eq!(sd["kind"], "sd-host");
     assert_eq!(sd["options"]["protocol"], "sdhc");
@@ -1196,19 +1232,143 @@ fn common_open_checks_generation_before_loading_startup_files() {
         update: std::path::PathBuf::from("unavailable.dat").into(),
         manifest: None,
         boot_rom: None,
-        card_image: None,
-        card_files: vec![],
-        second_card_image: None,
-        second_card_files: vec![],
+        cards: Default::default(),
         scene: None,
         output: None,
         mode: Mode::Strict,
         quantum: None,
+        execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
         camera_settings: Default::default(),
         flash_seeds: Vec::new(),
     });
     assert_eq!(
         open(resolved, inputs).err().unwrap(),
         "startup inputs do not match configuration x70-110-rec"
+    );
+}
+
+#[test]
+fn exr2_construction_connects_the_declared_sensor_to_a_physical_scene() {
+    for firmware in ["xe2-411", "xe2s-111"] {
+        let prepared = prepare(firmware, &[]).unwrap();
+        let sensor = exr2::SENSOR_FRAMES;
+        assert_eq!(prepared.scene["sensors"][sensor]["pixels"], "rgb24");
+        let rgb = prepared
+            .generated_assets
+            .iter()
+            .find(|asset| asset.name == sensor)
+            .unwrap();
+        assert_eq!(rgb.pattern, [128, 128, 128]);
+        let nodes = prepared.devices_value["nodes"].as_array().unwrap();
+        let kind = |kind: &str| {
+            nodes
+                .iter()
+                .find(|node| node["model"]["kind"] == kind)
+                .unwrap()
+        };
+        let input = &kind("image-input")["model"];
+        assert_eq!(input["options"]["clock"]["source"]["kind"], "sensor");
+        assert_eq!(input["options"]["sensor_period_ticks"], 1_200_000);
+        assert_eq!(input["sensor"]["frames"], sensor);
+        let controls = &input["sensor"]["controls"];
+        assert_eq!(controls["kind"], "xtrans16");
+        assert_eq!(controls["options"]["curtains"]["second_output"], 1);
+        assert_eq!(controls["options"]["preview_field"], json!([2496, 3344]));
+        assert!(controls["projection"].is_null());
+        let live = kind("external-frames");
+        assert_eq!(live["model"]["radiometric"]["frames"], sensor);
+        assert!(
+            live["dependencies"]
+                .as_array()
+                .unwrap()
+                .contains(&kind("image-input")["name"])
+        );
+        assert_eq!(
+            kind("statistics")["model"]["grid"],
+            "sensor_statistics_grid"
+        );
+        assert_eq!(
+            prepared.devices_value["wires"]["sensor_exposure"],
+            "exposure"
+        );
+    }
+}
+
+#[test]
+fn exr2_construction_declares_the_xe2s_still_chain() {
+    let prepared = prepare("xe2s-111", &[]).unwrap();
+    let readback = &model(&prepared, "peripheral_13_image_input")["memory_outputs"];
+    for output in ["image_output_0", "image_output_1"] {
+        assert_eq!(&model(&prepared, output)["memory_outputs"], readback);
+    }
+    let stream = &model(&prepared, "peripheral_29_warp")["stream"];
+    assert_eq!(
+        &model(&prepared, "peripheral_31_jpeg_encoder")["stream"],
+        stream
+    );
+    let wires = &prepared.devices_value["wires"];
+    assert_eq!(wires[readback.as_str().unwrap()], "memory-outputs");
+    assert_eq!(wires[stream.as_str().unwrap()], "stream");
+    for (name, line) in [
+        ("peripheral_26_prefilter", 49),
+        ("peripheral_27_raw_statistics", 50),
+        ("peripheral_28_still_processor", 61),
+        ("image_combination", 68),
+    ] {
+        assert_eq!(model(&prepared, name)["irq"]["line"], line, "{name}");
+    }
+    assert_eq!(
+        model(&prepared, "peripheral_28_still_processor")["options"]["cfa"],
+        model(&prepared, "peripheral_13_image_input")["options"]["cfa"]
+    );
+    // The shutter charge cam takes its travel from the attached part and is
+    // released by comparator 0 (X-E2S card 46: pin 6 opens after its edge).
+    let cam = model(&prepared, "acquisition_contacts");
+    assert_eq!(cam["kind"], "contact-cam");
+    assert_eq!(cam["options"]["initial_run_ticks"], 525_000);
+    assert_eq!(cam["options"]["release_ticks"], 75_000);
+    let release = cam["release"].as_str().unwrap();
+    assert_eq!(
+        model(&prepared, "peripheral_13_image_input")["comparator_outputs"][0],
+        release
+    );
+    assert_eq!(wires[release], json!({"logic-level": false}));
+    // X-E2S cards 62 (probe-only build, 0x2c) and 49 (full build, 0x0c): the
+    // still-prep drive mode keeps sync and a source selection starts its frame
+    // at once.
+    let input = model(&prepared, "peripheral_13_image_input");
+    assert_eq!(input["options"]["clock"]["gate_start_edges"], true);
+    assert_eq!(
+        input["sensor"]["controls"]["options"]["synced_modes"],
+        json!([0x0c, 0x2c])
+    );
+}
+
+#[test]
+fn exr2_construction_answers_its_face_detector_with_declared_results() {
+    use fujimod_catalog_run_inputs::RunFaceResultProfile;
+    let face = |profile: Option<RunFaceResultProfile>| {
+        let mut resolved = ResolvedConfiguration::bundled("xe2s-111").unwrap();
+        resolved
+            .configuration
+            .preset
+            .as_mut()
+            .unwrap()
+            .factory_options
+            .face_result_profile = profile;
+        model(&prepared(resolved).unwrap(), "face_detector").clone()
+    };
+    let passive = face(None);
+    assert_eq!(passive["kind"], "face-detector");
+    assert_eq!(passive["options"]["mode"], "configuration");
+    assert!(passive["options"].get("results").is_none());
+    assert_eq!(
+        face(Some(RunFaceResultProfile::Empty))["options"]["results"],
+        "empty"
+    );
+    let boxed = face(Some(RunFaceResultProfile::Box64x20));
+    assert_eq!(
+        (&boxed["kind"], &boxed["profile"]),
+        (&json!("face-results"), &json!("box64x20"))
     );
 }

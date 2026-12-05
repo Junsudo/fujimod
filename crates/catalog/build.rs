@@ -75,6 +75,8 @@ fn main() {
             ("Firmware", "control-ids.generated.json") => "ControlIds",
             ("Firmware", "first-start.generated.json") => "FirstStart",
             ("Firmware", "ui-scene-names.generated.json") => "UiSceneNames",
+            ("Firmware", "rec-readiness.generated.json") => "RecReadiness",
+            ("Firmware", "application-startup.generated.json") => "ApplicationStartup",
             ("Firmware", "ui-setting-names.generated.json") => "UiSettingNames",
             ("Firmware", "ui-event-codes.generated.json") => "UiEventCodes",
             ("Firmware", "osd-items.generated.json") => "OsdItems",
@@ -113,8 +115,10 @@ fn main() {
         let relative = path
             .strip_prefix(&root)
             .expect("catalog file is under root");
+        // Labels are catalog paths read on every target, so they use `/` even
+        // when the host that builds the catalog separates paths with `\`.
         let include = relative.to_string_lossy().replace('\\', "/");
-        let label = relative.to_string_lossy();
+        let label = &include;
         let document = if let Some(packed) = &mut packed {
             let bytes = fs::read(&path).expect("read catalog document");
             packed.write_all(&bytes).expect("compress catalog document");

@@ -27,21 +27,29 @@ install a software Vulkan driver (Mesa's lavapipe).
 
 ## Camera module
 
-`camera_open` takes a catalog firmware id and a boot. The firmware update,
-boot ROM and reference camera sections come from its source record under
+`camera_open` takes a camera `name` and `camera`, the camera description every
+front door takes: a catalog `body`, optionally its `firmware`, and a boot. The
+firmware update, boot ROM and reference camera sections come from its source
+record under
 `FUJIMOD_FIRMWARE_LIBRARY`, or the current directory when it is unset. It
 restores the library's saved boot for the same
 inputs when it holds one, boots to REC otherwise, or restores a checkpoint
 file written by a camera built from the same inputs. `boot_cache: false` boots
-from scratch and saves nothing.
+from scratch and saves nothing. On ARM64 and x86-64 macOS and Linux, exact
+EXR II, XP4, and X-Processor Pro boots use Dynarmic by default. The open report
+includes the selected CPU backend. Named checkpoints reopen with their saved
+backend.
 
 To SD boot an X70 1.10 from its current release card:
 
 ```json
 {
-  "firmware": "x70-110",
-  "boot": "sd-card",
-  "execution_policy": "interactive"
+  "camera": {
+    "body": "x70",
+    "firmware": "1.10",
+    "boot": "sd-card",
+    "execution_policy": "interactive"
+  }
 }
 ```
 
@@ -49,10 +57,12 @@ Give `sd_card` to boot a FujiMod tree from a directory instead:
 
 ```json
 {
-  "firmware": "x70-110",
-  "boot": "sd-card",
-  "sd_card": "path/to/sd-card",
-  "execution_policy": "interactive"
+  "camera": {
+    "body": "x70",
+    "boot": "sd-card",
+    "sd_card": { "directory": "path/to/sd-card" },
+    "execution_policy": "interactive"
+  }
 }
 ```
 
@@ -60,9 +70,7 @@ For autostart, let the card's installer write internal flash once:
 
 ```json
 {
-  "firmware": "x70-110",
-  "boot": "autostart",
-  "execution_policy": "interactive"
+  "camera": { "body": "x70", "boot": "autostart", "execution_policy": "interactive" }
 }
 ```
 
@@ -84,6 +92,7 @@ defaults to `exact`.
 | `camera_controls`                                                                              | Control ids, kinds and positions                                                                                                                           |
 | `camera_press`, `camera_turn`                                                                  | Press a control or turn a rotary control, each edge confirmed by the firmware's key scanner, then settle                                                   |
 | `camera_set`                                                                                   | Move a dial, switch, ring or lever to a named position through the contact driver, confirmed by the firmware's own observation of the control, then settle |
+| `camera_set_picture`                                                                           | Change the picture, its brightness (`ev`) or its focus from the next frame on (the camera description's `picture` forms), then settle                      |
 | `camera_screen`, `camera_state`                                                                | Screen and state without advancing time                                                                                                                    |
 | `camera_read_memory`                                                                           | Physical memory as a hex dump or file                                                                                                                      |
 | `camera_profile_start`, `camera_profile_collect`, `camera_profile_show`, `camera_profile_diff` | Instructions executed per basic block, and what changed between two runs                                                                                   |

@@ -46,6 +46,11 @@ pub struct Coprocessor {
     pub crn: u32,
     pub crm: u32,
     pub opc2: u32,
+    /// 1 selects the Secure copy of a banked register. 0 selects the copy
+    /// the guest's own MRC and MCR reach: on a Cortex-A7 the Secure copy
+    /// while SCR.NS is clear (its reset state) and the Non-secure copy once
+    /// it is set; the only copy on a processor without the Security
+    /// Extensions or a backend that does not bank registers.
     pub secure: u32,
     pub wide: bool,
 }
@@ -67,6 +72,16 @@ impl SystemRegister {
             crn: ((value >> 7) & 15) as u8,
             crm: ((value >> 3) & 15) as u8,
             op2: (value & 7) as u8,
+        }
+    }
+    /// Register fields in an AArch64 trapped MRS or MSR syndrome.
+    pub const fn from_trap_syndrome(syndrome: u64) -> Self {
+        Self {
+            op0: ((syndrome >> 20) & 3) as u8,
+            op1: ((syndrome >> 14) & 7) as u8,
+            crn: ((syndrome >> 10) & 15) as u8,
+            crm: ((syndrome >> 1) & 15) as u8,
+            op2: ((syndrome >> 17) & 7) as u8,
         }
     }
     pub fn encoding(self) -> Result<u16, String> {

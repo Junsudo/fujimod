@@ -105,7 +105,7 @@ pub struct Run {
     pub load_snapshot: Option<PathBuf>,
     pub save_snapshot: Option<PathBuf>,
     /// The original update file.
-    pub update: PathBuf,
+    pub update: crate::FirmwareFile,
     pub manifest: Option<PathBuf>,
     pub watch_pcs: Option<String>,
     /// Physical ranges `ADDR:LEN[,ADDR:LEN...]` whose writes are logged to stderr.
@@ -115,17 +115,11 @@ pub struct Run {
     pub dump: Option<String>,
     pub hash: Option<String>,
     /// The boot ROM, for a configuration that starts from it.
-    pub boot_rom: Option<PathBuf>,
-    /// A raw SD card image in place of the in-memory volume. ROM and SD starts load it read-only;
-    /// the loader start puts it in slot 1 and writes changed sectors back at the end of the run.
-    pub card_image: Option<PathBuf>,
-    /// Files on the SD card, as `(name, path)`: the startup card of a ROM or SD start, or the
-    /// slot-1 card of the loader start.
-    pub card_files: Vec<(String, PathBuf)>,
-    /// The loader start's card in SD slot 2: a raw image (changed sectors are written back at
-    /// the end of the run) or files for an in-memory volume.
-    pub second_card_image: Option<PathBuf>,
-    pub second_card_files: Vec<(String, PathBuf)>,
+    pub boot_rom: Option<crate::FirmwareFile>,
+    /// Cards by SD slot (1, and 2 on a body with a second slot). A ROM or SD start takes its
+    /// startup card from slot 1 and loads an image read-only; the loader start inserts each card
+    /// and writes an image's changed sectors back at the end of the run.
+    pub cards: std::collections::BTreeMap<u8, crate::media::CardInsert>,
     /// Scripted key presses: `t=SECONDS:KEY;...` (a leading `-` on KEY releases it).
     pub keys: Option<String>,
     pub gpio: Option<String>,
@@ -147,6 +141,11 @@ pub struct Run {
     pub mods: Vec<String>,
     /// Scene file replacing the configuration's scene.
     pub scene: Option<PathBuf>,
+    /// What the camera sees from its start: its picture, brightness and focus. Empty: the
+    /// flat stand-in, at the reference brightness, in focus everywhere.
+    pub scene_start: Vec<fujimod_emulator_session::SceneChange>,
+    /// Changes to what the camera sees at guest milliseconds after the start.
+    pub scene_changes: Vec<(u64, fujimod_emulator_session::SceneChange)>,
     /// Instructions per scheduler turn, replacing the configuration's.
     pub quantum: Option<usize>,
     /// Stop after this much guest time.
@@ -165,7 +164,7 @@ impl Run {
     /// A boot of `update` with no caller inputs, recording into `output`.
     pub fn new(
         configuration: ResolvedConfiguration,
-        update: PathBuf,
+        update: impl Into<crate::FirmwareFile>,
         execution_policy: ExecutionPolicy,
         output: PathBuf,
     ) -> Self {
@@ -173,7 +172,7 @@ impl Run {
             configuration,
             load_snapshot: None,
             save_snapshot: None,
-            update,
+            update: update.into(),
             manifest: None,
             watch_pcs: None,
             watch_writes: None,
@@ -182,10 +181,7 @@ impl Run {
             dump: None,
             hash: None,
             boot_rom: None,
-            card_image: None,
-            card_files: Vec::new(),
-            second_card_image: None,
-            second_card_files: Vec::new(),
+            cards: Default::default(),
             keys: None,
             gpio: None,
             hdmi_connect_at_ms: None,
@@ -198,6 +194,8 @@ impl Run {
             patch_file: None,
             mods: Vec::new(),
             scene: None,
+            scene_start: Vec::new(),
+            scene_changes: Vec::new(),
             quantum: None,
             seconds: None,
             instruction_limit: None,
@@ -208,6 +206,33 @@ impl Run {
         }
     }
 }
+
+/// The scheduler quantum of an Interactive XP5 run, or `None` to keep the
+/// configuration's. One processor's turn is one slice: a short slice costs a
+/// wakeup per switch but keeps the timeline tight, while a long one lets a
+/// spinning processor run far past its peers before they are serviced.
+/// Measured on xt5-431 and x100vi-131 (Linux, Unicorn, 100 ms guest time):
+/// 500-1000 entries per slice is about 700 ms of host time, 5000 about
+/// 800-950 ms. The configuration's 1000 is the measured optimum, so
+/// Interactive keeps it and Exact, whose quantum is not a scheduling knob,
+/// is left to the configuration.
+///
+/// Re-calibrated at 1000, 10,000, 25,000 and 50,000 on both bodies (Linux,
+/// Unicorn, 2 s guest time, one run each): only 1000 leaves the board state
+/// byte-identical to the accepted build. Every larger slice moves a processor
+/// past a peer's interrupt deadline, so the M-core's NVIC deadline, the timer
+/// generations, the per-core instruction totals and the final `waiting` set
+/// all change; the display frames happen to stay equal, so the state is the
+/// check that matters. Host time does not improve either (xt5-431 53.7 s at
+/// 1000 vs 50.1/49.5/51.5 s at 10k/25k/50k; x100vi-131 76.1 s at 1000 vs
+/// 94.4/106.4/131.1 s), so 1000 stays.
+fn interactive_quantum(policy: ExecutionPolicy) -> Option<usize> {
+    matches!(policy, ExecutionPolicy::Interactive).then_some(INTERACTIVE_QUANTUM)
+}
+
+/// Instructions per scheduler slice in Interactive mode, measured on both
+/// XP5 bodies (see `interactive_quantum`).
+const INTERACTIVE_QUANTUM: usize = 1000;
 
 /// Host-time cadence of status lines, so a slow run is visibly alive.
 const WALL_STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -245,11 +270,13 @@ pub struct RunHost {
     timed_gpio: VecDeque<(u64, u64, (u8, u8, bool))>,
     hdmi_connect_at: Option<u64>,
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
+    timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
     watch_writes: Vec<(u64, u64)>,
     watch_after: Option<(u64, u64)>,
     frames: Vec<Frame>,
     latest_frame: Option<Frame>,
+    rec_observer: Option<crate::xp5_rec::Observer>,
     phase: super::phase::PhaseRecorder,
 }
 
@@ -258,7 +285,7 @@ impl RunHost {
     pub fn open(run: Run) -> Result<Self, String> {
         let wall_start = Instant::now();
         let Run {
-            configuration,
+            mut configuration,
             load_snapshot,
             save_snapshot,
             update,
@@ -270,10 +297,7 @@ impl RunHost {
             dump,
             hash,
             boot_rom: rom_path,
-            card_image: sd_image,
-            card_files,
-            second_card_image,
-            second_card_files,
+            cards,
             keys: key_script,
             gpio: gpio_spec,
             hdmi_connect_at_ms,
@@ -286,6 +310,8 @@ impl RunHost {
             patch_file,
             mods: mod_specs,
             scene,
+            scene_start,
+            scene_changes,
             quantum: quantum_override,
             seconds: limit,
             instruction_limit,
@@ -366,21 +392,35 @@ impl RunHost {
             }
         }
         timed_pokes.sort_by_key(|(at_ms, _)| *at_ms);
-        let request = Startup {
-            update: update.into(),
+        let mut request = Startup {
+            update,
             manifest,
-            boot_rom: rom_path.map(Into::into),
-            card_image: sd_image,
-            card_files,
-            second_card_image,
-            second_card_files,
+            boot_rom: rom_path,
+            cards,
             scene,
             output: Some(run_directory.clone()),
             mode,
-            quantum: quantum_override,
+            execution_policy: policy,
+            quantum: quantum_override.or_else(|| interactive_quantum(policy)),
             camera_settings,
             flash_seeds: Vec::new(),
         };
+        let snapshot = load_snapshot
+            .as_deref()
+            .map(crate::SnapshotFile::read)
+            .transpose()?;
+        if let Some(snapshot) = &snapshot {
+            request.execution_policy = snapshot.execution_policy()?;
+        }
+        if let Some(snapshot) = &snapshot
+            && configuration
+                .configuration
+                .preset
+                .as_ref()
+                .is_none_or(|preset| preset.factory_options.cpu_backend.is_none())
+        {
+            configuration.override_cpu_backend(snapshot.cpu_backend()?)?;
+        }
         let crate::Camera {
             mut session,
             ticks_per_second,
@@ -399,11 +439,11 @@ impl RunHost {
             card_write_back,
         } = facts;
         let inputs = inputs.ok_or("XP5 camera has no physical input handle")?;
-        if let Some(path) = load_snapshot {
-            // Restoring runs the processors to the snapshot boundary; an HVF
-            // processor starts asynchronous runs only under the interactive policy.
-            session.board.set_execution_policy(policy)?;
-            crate::load_snapshot(&mut session, &path)?;
+        for change in &scene_start {
+            session.change_scene(change)?;
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.restore(&mut session)?;
         }
         session
             .board
@@ -497,6 +537,12 @@ impl RunHost {
             .into_iter()
             .map(|(at_ms, write)| (millisecond_tick(at_ms), at_ms, write))
             .collect();
+        let mut pictures = scene_changes;
+        pictures.sort_by_key(|(at_ms, _)| *at_ms);
+        let timed_pictures = pictures
+            .into_iter()
+            .map(|(at_ms, picture)| (millisecond_tick(at_ms), at_ms, picture))
+            .collect();
         if hdmi_connect_at_ms.is_some() && !inputs.has_hdmi_transmitter() {
             return Err("--hdmi-connect-at requires a board with an HDMI transmitter".into());
         }
@@ -509,6 +555,8 @@ impl RunHost {
         let limits =
             crate::host::Limits::new(&session, instruction_limit, limit, ticks_per_second)?
                 .with_wall(wall_seconds);
+        let rec_observer = (!discovery && configuration.reference.rec_readiness.is_some())
+            .then(crate::xp5_rec::Observer::default);
         eprintln!(
             "FUJIMOD XP5 session configuration={configuration_id} firmware={} policy={} quantum={quantum} run={}",
             firmware.id,
@@ -531,7 +579,13 @@ impl RunHost {
                 .saturating_add(crate::host::duration_ticks(status_every, ticks_per_second)),
             status_every,
             next_wall_status: Instant::now() + WALL_STATUS_EVERY,
-            slice: (ticks_per_second / 1_000).clamp(1, 100_000_000),
+            slice: (ticks_per_second
+                / if policy == ExecutionPolicy::Interactive {
+                    100
+                } else {
+                    1_000
+                })
+            .clamp(1, 100_000_000),
             patches,
             fujimod,
             interrupted,
@@ -545,11 +599,13 @@ impl RunHost {
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
             frames: Vec::new(),
             latest_frame: None,
+            rec_observer,
             phase,
         })
     }
@@ -559,6 +615,7 @@ impl RunHost {
     /// spent, the run was interrupted, or the board went quiescent.
     pub fn step(&mut self) -> Result<bool, String> {
         let Self {
+            configuration,
             session,
             inputs,
             outputs,
@@ -575,9 +632,11 @@ impl RunHost {
             next_wall_status,
             frames,
             latest_frame,
+            rec_observer,
             timed_gpio,
             hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
@@ -616,6 +675,14 @@ impl RunHost {
             poke_word(&session.board, address, value)?;
             eprintln!("FUJIMOD XP5 poke: {address:#x}={value:#x} at {at_ms} ms (tick {now})");
         }
+        while timed_pictures.front().is_some_and(|item| item.0 <= now) {
+            let (_, at_ms, change) = timed_pictures.pop_front().unwrap();
+            session.change_scene(&change)?;
+            eprintln!(
+                "FUJIMOD XP5 scene: {} at {at_ms} ms (tick {now})",
+                change.describe()
+            );
+        }
         if let Some((at, after_ms)) = *watch_after
             && at <= now
         {
@@ -630,7 +697,12 @@ impl RunHost {
             *hdmi_connect_at,
             timed_gpio.front().map(|item| item.0),
             timed_pokes.front().map(|item| item.0),
+            timed_pictures.front().map(|item| item.0),
             watch_after.map(|item| item.0),
+            (*policy == ExecutionPolicy::Interactive
+                && *status_every != Duration::ZERO
+                && *next_status > now)
+                .then_some(*next_status),
         ]
         .into_iter()
         .flatten()
@@ -640,7 +712,22 @@ impl RunHost {
             println!("{line}");
         }
         print_write_notes(&session.board, *ticks_per_second);
-        for frame in session.board.take_frames() {
+        let window_frames = session.board.take_frames();
+        if !window_frames.is_empty()
+            && let Some(observer) = rec_observer
+            && let Some(readiness) = &configuration.reference.rec_readiness
+            && observer.check(session, readiness).is_ok()
+        {
+            // A fixed-budget run can reach the screen on its last window.
+            // Check the readiness words at the boundary that published it.
+            for frame in &window_frames {
+                observer.frame(frame.output, &frame.rgba);
+            }
+            if observer.note_shooting_screen(session) {
+                *rec_observer = None;
+            }
+        }
+        for frame in window_frames {
             let bank = frame.output;
             let modeled_sequence = frame.sequence;
             *latest_frame = Some(frame.clone());
@@ -664,7 +751,7 @@ impl RunHost {
         // A guest-time cadence goes quiet when the guest advances slowly; report on host time too.
         if Instant::now() >= *next_wall_status {
             phase.record("status", &session.board, None)?;
-            let state = session.board.state();
+            let state = session.board.status_observation()?;
             eprintln!(
                 "FUJIMOD XP5 status: {}",
                 shared_boot_summary(&state, &session.board, *policy)
@@ -673,7 +760,7 @@ impl RunHost {
         }
         if *status_every != Duration::ZERO && now >= *next_status {
             phase.record("status", &session.board, None)?;
-            let state = session.board.state();
+            let state = session.board.status_observation()?;
             eprintln!(
                 "FUJIMOD XP5 status: {}",
                 shared_boot_summary(&state, &session.board, *policy)
@@ -753,6 +840,7 @@ impl RunHost {
     /// `outcome` still leaves its records.
     pub fn finish(self, outcome: Result<(), String>) -> Result<Value, String> {
         let Self {
+            configuration,
             configuration_id,
             firmware,
             policy,
@@ -838,11 +926,13 @@ impl RunHost {
         }
         Ok(json!({
             "engine": session.definition["engine"],
+            "cpu_backend": crate::cpu_backend(&configuration),
             "configuration": configuration_id,
             "firmware": firmware,
             "instructions": session.board.instruction_counts(),
             "now": session.board.now(),
             "stop_reason": stop_reason.name(),
+            "run_report": session.board.run_report()?,
             "discovery_callee_stubs": session.board.discovery_callee_stubs(),
             "run_directory": run_directory,
             "state": shared_boot_summary(&state, &session.board, policy),

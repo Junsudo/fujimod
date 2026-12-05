@@ -5,9 +5,6 @@
   "purpose": "rom_boot",
   "body_id": "xh2",
   "firmware_id": "xh2-533",
-  "start": {
-    "kind": "loader"
-  },
   "execution": {
     "mode": "strict",
     "engine": "hypervisor",
@@ -16,70 +13,6 @@
       "numerator": 1,
       "denominator": 1
     }
-  },
-  "inputs": {
-    "kind": "xp5",
-    "ticks_per_second": 1000000000,
-    "blocks": [
-      {
-        "kind": "adc",
-        "block_id": "adc",
-        "samples": [
-          2713, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095, 4095
-        ]
-      },
-      {
-        "kind": "flash",
-        "block_id": "flash-aperture",
-        "part_id": "xh2-serial-nor",
-        "source": "firmware_update",
-        "erased_tail": 255,
-        "seeds": []
-      },
-      {
-        "kind": "gpio",
-        "block_id": "gpio",
-        "levels": [],
-        "outputs": [
-          {
-            "port": 15,
-            "levels": 40960
-          }
-        ],
-        "pins": [
-          {
-            "port": 11,
-            "pin": 4,
-            "high": false
-          }
-        ]
-      }
-    ],
-    "parts": [
-      {
-        "kind": "clock",
-        "part_id": "power-controller",
-        "seconds": 845151906,
-        "valid": true
-      },
-      {
-        "kind": "bis_revision",
-        "part_id": "bis-configuration",
-        "revision": [0, 0],
-        "samples": [0, 0],
-        "block": [0, 0, 0, 0, 0, 0],
-        "idle_high": false
-      },
-      {
-        "kind": "motion",
-        "part_id": "lsm6ds",
-        "temperature": 0,
-        "angular_rate": [0, 0, 0],
-        "acceleration": [0, 0, 0]
-      }
-    ],
-    "timings": [],
-    "ladders": []
   },
   "scene": {
     "kind": "xp5",
@@ -129,33 +62,15 @@
       }
     ]
   },
-  "bus_byte_times": [
-    {
-      "block_id": "i2c1",
-      "ticks": 1000000
-    },
-    {
-      "block_id": "i2c2",
-      "ticks": 1000000
-    }
-  ],
   "overlays": [],
   "preset": {
     "factory_options": {},
-    "hardware_selection": {
-      "soc_profile_id": "xp5",
-      "body_profile_id": "xh2"
-    },
-    "firmware_profile_id": "xh2-533"
-  },
-  "polled_serial_blocks": ["spi2", "spi8"],
-  "unobserved_interrupt_blocks": ["spi5"],
-  "sd_clock_steps": [
-    {
-      "block_id": "sd-host-0",
-      "interface": 2,
-      "default_speed": 4,
-      "high_speed": 2
+    "firmware_profile_id": "xh2-533",
+    "settings": {
+      "requested": {
+        "language": "en",
+        "setup": "done"
+      }
     }
-  ]
+  }
 }

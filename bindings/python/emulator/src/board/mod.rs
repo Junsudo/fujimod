@@ -304,6 +304,48 @@ impl Drop for Board {
 }
 #[pymethods]
 impl Board {
+    /// Show `picture` on the camera from its next frame, statistics sample or
+    /// encode on: `bars`, `video:…` or `fifo:…`, `none` for the flat stand-in,
+    /// or the path of an uncompressed 24- or 32-bit BMP (the `picture` forms
+    /// of the camera description). `bmp` gives the BMP's bytes instead.
+    #[pyo3(signature = (picture=None, bmp=None))]
+    fn set_scene_picture(&mut self, picture: Option<&str>, bmp: Option<Vec<u8>>) -> PyResult<()> {
+        use fujimod_emulator_session::ScenePicture;
+        let picture = match (picture, bmp) {
+            (Some(spec), None) => ScenePicture::parse(spec),
+            (None, Some(bytes)) => ScenePicture::BmpBytes(bytes),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "give a picture or the bytes of a BMP, not both",
+                ));
+            }
+        };
+        self.session_mut()?
+            .set_scene_picture(&picture)
+            .map_err(PyValueError::new_err)
+    }
+    /// Make the picture `stops` brighter than the sensor model's reference (0:
+    /// the reference) from the next frame on. Refused unless finite and within
+    /// ±30 stops.
+    fn set_scene_ev(&mut self, stops: f64) -> PyResult<()> {
+        self.session_mut()?
+            .set_scene_stops(stops)
+            .map_err(PyValueError::new_err)
+    }
+    /// Put the picture in focus at `focus` from the next frame on: `N` lens
+    /// units or `N%` of the lens travel; `None` or `none`, in focus at every
+    /// lens position.
+    #[pyo3(signature = (focus=None))]
+    fn set_scene_focus(&mut self, focus: Option<&str>) -> PyResult<()> {
+        let focus = match focus.map(str::trim) {
+            None | Some("none") => None,
+            Some(text) => Some(
+                fujimod_emulator_session::SceneFocus::parse(text).map_err(PyValueError::new_err)?,
+            ),
+        };
+        self.session_mut()?.set_scene_focus(focus);
+        Ok(())
+    }
     fn set_execution_policy(&mut self, policy: &str) -> PyResult<()> {
         let policy = fujimod_emulator_cpu::ExecutionPolicy::parse(policy).map_err(error)?;
         if self.driver.is_some() && policy != fujimod_emulator_cpu::ExecutionPolicy::Exact {
@@ -812,7 +854,8 @@ impl Board {
                 "Python devices supplied for nodes that do not select an adapter",
             ));
         }
-        let mut bus = Bus::from_graph(mode, built.graph).map_err(error)?;
+        let bus = Bus::from_graph(mode, built.graph).map_err(error)?;
+        let mut bus = bus.shared;
         bus.continue_refusals(continue_refusals).map_err(error)?;
         let mut board = graph
             .build(factory::Options::new(engine), bus, None)
@@ -1193,6 +1236,12 @@ impl Board {
     ) -> PyResult<()> {
         self.session_mut()?
             .serial_status_input(node, route, register, value)
+            .map_err(error)
+    }
+    /// Remove backup power from an EXR II MCU before either CPU executes.
+    fn exr2_backup_power_lost(&mut self, node: &str, route: usize) -> PyResult<()> {
+        self.session_mut()?
+            .serial_backup_power_lost(node, route)
             .map_err(error)
     }
     fn watch_pcs(&mut self, addresses: Vec<u64>) -> PyResult<()> {
@@ -1748,6 +1797,11 @@ impl Board {
     fn display_frame_count(&self, output: usize) -> PyResult<u64> {
         self.board()?.display_frame_count(output).map_err(error)
     }
+    /// Guest accesses to unclocked peripheral windows, encoded as JSON.
+    fn clock_faults(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.clock_faults().map_err(error)?)
+            .map_err(|e| error(e.to_string()))
+    }
     fn device_states(&self, kind: &str) -> PyResult<String> {
         serde_json::to_string(&self.board()?.device_states(kind).map_err(error)?)
             .map_err(|e| error(e.to_string()))
@@ -1914,6 +1968,11 @@ impl Board {
         self.board()?
             .with_device::<Dwc3, _>(id, |usb| usb.save().to_string())
             .map_err(error)
+    }
+    /// Each scanning output's status as JSON: the `outputs` member of `state`,
+    /// without saving the rest of the board.
+    fn outputs_state(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.outputs_state()).map_err(|e| error(e.to_string()))
     }
     /// The frame each scanning output shows now, as
     /// (output, sequence, width, height, RGBA bytes).

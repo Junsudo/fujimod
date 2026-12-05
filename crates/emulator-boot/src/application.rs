@@ -21,11 +21,16 @@ use std::{
 /// A checked emulation plan and explicit update file.
 pub struct Startup {
     pub update: crate::FirmwareFile,
-    pub plan: PathBuf,
+    /// A caller's startup plan in place of the firmware's catalog application
+    /// startup.
+    pub plan: Option<PathBuf>,
     pub discovery: bool,
     pub quantum: Option<usize>,
     pub card_image: Option<PathBuf>,
-    pub card_files: Vec<(String, PathBuf)>,
+    pub card_files: Vec<(String, crate::media::CardFile)>,
+    /// The run's card for SD slot 2, which fills the body's second SD host
+    /// (XP4); `None` leaves that slot as the catalog declares it.
+    pub second_card: Option<crate::media::CardInsert>,
     /// Settings to place in the plan's NOR journal before boot (XP4); empty places nothing.
     pub camera_settings: BTreeMap<String, String>,
 }
@@ -33,7 +38,7 @@ pub struct Startup {
 /// Application startup facts. File references are relative to the plan's directory.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct PlanFile {
     configuration_id: String,
     flash: Option<PathBuf>,
     #[serde(default)]
@@ -41,6 +46,141 @@ struct Document {
     #[serde(default)]
     card_files: BTreeMap<String, PathBuf>,
     board: Plan,
+}
+
+/// A start's board plan and the card files it brings.
+struct Document {
+    card_files: BTreeMap<String, Vec<u8>>,
+    board: Plan,
+}
+
+/// The images, NOR contents and assets of a start, beside its plan.
+type StartParts = (
+    Document,
+    Option<Vec<u8>>,
+    Vec<(u64, Vec<u8>)>,
+    BTreeMap<String, Vec<u8>>,
+);
+
+/// The start the firmware's catalog application startup declares, built from
+/// the update: the images the stock loader places, its boot-information
+/// block, the NOR contents and the statistics buffers the processor reads.
+fn catalog_start(resolved: &ResolvedConfiguration, update: &[u8]) -> Result<StartParts, String> {
+    use fujimod_catalog::application_startup::{ApplicationKind, ImageEncoding};
+    let firmware = &resolved.reference.firmware.id;
+    let startup = resolved
+        .reference
+        .application_startup
+        .as_ref()
+        .ok_or_else(|| {
+            format!("firmware {firmware} declares no application startup; name an application plan")
+        })?;
+    let inverted: Vec<u8> = update.iter().map(|byte| !byte).collect();
+    let digest = |data: &[u8]| format!("{:x}", Sha256::digest(data));
+    let extent = |offset: u64, size: u64| {
+        usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(size).ok())
+            .and_then(|(offset, size)| inverted.get(offset..offset.checked_add(size)?))
+            .ok_or_else(|| format!("firmware {firmware} start reads past its update"))
+    };
+    let mut images = Vec::with_capacity(startup.images.len() + 1);
+    for image in &startup.images {
+        let data = match image.encoding {
+            ImageEncoding::Raw => extent(image.dat_offset, image.size)?.to_vec(),
+            ImageEncoding::Method4 => {
+                let start = usize::try_from(image.dat_offset)
+                    .ok()
+                    .filter(|start| *start < inverted.len())
+                    .ok_or_else(|| format!("firmware {firmware} start reads past its update"))?;
+                let (mut data, _) = fujimod_firmware::decompress(&inverted[start..])
+                    .map_err(|error| format!("firmware {firmware} image: {error}"))?;
+                if (data.len() as u64) < image.size {
+                    return Err(format!(
+                        "firmware {firmware} image at {:#x} decodes short",
+                        image.address
+                    ));
+                }
+                data.truncate(image.size as usize);
+                data
+            }
+        };
+        if digest(&data) != image.sha256 {
+            return Err(format!(
+                "firmware {firmware} image at {:#x} differs from its declared SHA-256",
+                image.address
+            ));
+        }
+        images.push((image.address, data));
+    }
+    let handoff = startup.handoff_block();
+    if digest(&handoff) != startup.loader_handoff.sha256 {
+        return Err(format!(
+            "firmware {firmware} boot-information block differs from its declared SHA-256"
+        ));
+    }
+    images.push((startup.loader_handoff.address, handoff));
+    let flash = startup
+        .flash
+        .as_ref()
+        .map(|flash| {
+            let data = extent(flash.dat_offset, flash.size)?.to_vec();
+            if digest(&data) != flash.sha256 {
+                return Err(format!(
+                    "firmware {firmware} NOR contents differ from their declared SHA-256"
+                ));
+            }
+            Ok(data)
+        })
+        .transpose()?;
+    let core: Vec<(Register, u64)> = startup
+        .registers
+        .iter()
+        .map(|(register, value)| {
+            serde_json::to_value(register)
+                .and_then(serde_json::from_value::<Register>)
+                .map(|register| (register, *value))
+                .map_err(|error| format!("firmware {firmware} entry register: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let registers = vec![core; startup.cores as usize];
+    let (board, assets) = match startup.kind {
+        ApplicationKind::Xp4 => (
+            Plan::Xp4 {
+                registers,
+                labels: startup.labels.clone(),
+            },
+            BTreeMap::new(),
+        ),
+        ApplicationKind::Xpp => {
+            let assets = startup
+                .assets
+                .iter()
+                .map(|name| {
+                    fujimod_catalog_configuration::bundled_asset(name)
+                        .map(|bytes| (name.clone(), bytes.to_vec()))
+                        .ok_or_else(|| format!("firmware {firmware} start names no asset {name}"))
+                })
+                .collect::<Result<BTreeMap<_, _>, String>>()?;
+            (
+                Plan::Xpp {
+                    registers,
+                    sub_cpu_registers: Vec::new(),
+                    assets: BTreeMap::new(),
+                },
+                assets,
+            )
+        }
+    };
+    Ok((
+        Document {
+            card_files: BTreeMap::new(),
+            board,
+        },
+        flash,
+        images,
+        assets,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -262,6 +402,16 @@ impl Board {
             Self::Shared(session) => fujimod_emulator_xp4_board::shared::nor_medium(session),
         }
     }
+
+    /// The medium in the board's first SD card slot, as the run has left it.
+    pub fn card_medium(&self) -> Result<fujimod_emulator_devices::parts::sd_card::Card, String> {
+        match self {
+            Self::Shared(session) => match session.contacts.keys().next() {
+                Some(name) => session.card_medium(name),
+                None => fujimod_emulator_xp4_board::shared::card_medium(session, 0),
+            },
+        }
+    }
 }
 
 pub struct Started {
@@ -346,20 +496,15 @@ impl Started {
             |_, _| Ok(()),
         )?;
         let (instructions, now) = self.progress();
-        let state = match &self.board {
-            Board::Shared(session) => session.board.state(),
-        };
-        let stubs = match &self.board {
-            Board::Shared(session) => session.board.discovery_callee_stubs(),
-        };
-        let mut result = json!({
+        let Board::Shared(session) = &self.board;
+        Ok(json!({
             "engine": self.engine,
             "instructions": instructions,
             "now": now,
-            "discovery_callee_stubs": stubs,
-        });
-        result["state"] = state;
-        Ok(result)
+            "discovery_callee_stubs": session.board.discovery_callee_stubs(),
+            "run_report": session.board.run_report()?,
+            "state": session.board.state(),
+        }))
     }
 }
 
@@ -400,17 +545,50 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
     {
         return Err("application update differs from the catalog identity".into());
     }
-    let document: Document = serde_json::from_slice(&bytes(Path::new(""), &startup.plan)?)
-        .map_err(|error| format!("{}: {error}", startup.plan.display()))?;
-    if document.configuration_id != resolved.configuration.id {
-        return Err("application startup plan selects another run configuration".into());
-    }
-    let directory = startup.plan.parent().unwrap_or_else(|| Path::new(""));
-    let mut flash = document
-        .flash
-        .as_deref()
-        .map(|path| bytes(directory, path))
-        .transpose()?;
+    let (document, mut flash, mut images, assets) = match &startup.plan {
+        Some(plan) => {
+            let document: PlanFile = serde_json::from_slice(&bytes(Path::new(""), plan)?)
+                .map_err(|error| format!("{}: {error}", plan.display()))?;
+            if document.configuration_id != resolved.configuration.id {
+                return Err("application startup plan selects another run configuration".into());
+            }
+            let directory = plan.parent().unwrap_or_else(|| Path::new(""));
+            let flash = document
+                .flash
+                .as_deref()
+                .map(|path| bytes(directory, path))
+                .transpose()?;
+            let images = document
+                .images
+                .iter()
+                .map(|image| {
+                    let data = bytes(directory, &image.file)?;
+                    if format!("{:x}", Sha256::digest(&data)) != image.sha256 {
+                        return Err(format!(
+                            "{} differs from its declared SHA-256",
+                            image.file.display()
+                        ));
+                    }
+                    Ok((image.address, data))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let assets = match &document.board {
+                Plan::Xpp { assets, .. } => named(directory, assets.clone())?,
+                Plan::Xp4 { .. } => BTreeMap::new(),
+            };
+            let card_files = named(directory, document.card_files)?;
+            (
+                Document {
+                    card_files,
+                    board: document.board,
+                },
+                flash,
+                images,
+                assets,
+            )
+        }
+        None => catalog_start(resolved, &update)?,
+    };
     let camera_settings = if startup.camera_settings.is_empty() {
         Value::Null
     } else {
@@ -420,9 +598,37 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         let nor = flash
             .as_mut()
             .ok_or("camera settings need the plan's flash")?;
-        crate::journal_settings::place(resolved, nor, &startup.camera_settings)?
+        let catalog_header = resolved
+            .reference
+            .settings
+            .as_ref()
+            .and_then(|layout| layout.profile.as_ref())
+            .filter(|profile| profile.power_register.is_none())
+            .and_then(|profile| profile.loader_offset);
+        if let (None, Some(offset)) = (&startup.plan, catalog_header) {
+            let address = resolved
+                .reference
+                .application_startup
+                .as_ref()
+                .ok_or("camera settings need a catalog startup record")?
+                .loader_handoff
+                .address;
+            let (_, handoff) = images
+                .iter_mut()
+                .find(|(base, _)| *base == address)
+                .ok_or("camera settings need the loader handoff image")?;
+            crate::journal_settings::place_catalog_profile(
+                resolved,
+                nor,
+                handoff,
+                offset,
+                &startup.camera_settings,
+            )?
+        } else {
+            crate::journal_settings::place(resolved, nor, &startup.camera_settings)?
+        }
     };
-    let mut files = named(directory, document.card_files)?;
+    let mut files = document.card_files;
     for (name, bytes) in crate::media::read_files(&startup.card_files)? {
         if files.insert(name.clone(), bytes).is_some() {
             return Err(format!("SD card file {name} supplied twice"));
@@ -450,7 +656,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         Mode::Strict
     };
     let body = &resolved.reference;
-    let board = match (body.soc.id.as_str(), document.board) {
+    let mut board = match (body.soc.id.as_str(), document.board) {
         ("xp4", Plan::Xp4 { registers, labels }) => {
             fujimod_emulator::board::factory::validate_engine(
                 engine,
@@ -478,6 +684,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                     flash,
                     card_files,
                     media,
+                    second_card: startup.second_card.as_ref(),
                     mode,
                     engine,
                     quantum,
@@ -489,9 +696,15 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
             Plan::Xpp {
                 registers,
                 sub_cpu_registers,
-                assets,
+                ..
             },
         ) => {
+            if startup.second_card.is_some() {
+                return Err(format!(
+                    "body {} has one SD card slot, not slot 2",
+                    body.body.id
+                ));
+            }
             if registers.len() != body.soc.processors.len() {
                 return Err(
                     "X-Processor Pro startup plan core count differs from the selected SoC".into(),
@@ -509,7 +722,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                     registers,
                 })
                 .collect::<Vec<_>>();
-            let mut assets = named(directory, assets)?;
+            let mut assets = assets;
             let assembly = xpp::assemble(
                 resolved,
                 &xpp::Inputs {
@@ -565,22 +778,24 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         }
         _ => return Err("application startup plan does not match the selected processor".into()),
     };
-    for image in document.images {
-        let data = bytes(directory, &image.file)?;
-        if format!("{:x}", Sha256::digest(&data)) != image.sha256 {
-            return Err(format!(
-                "{} differs from its declared SHA-256",
-                image.file.display()
-            ));
-        }
+    for (address, data) in images {
         match &board {
-            Board::Shared(session) => session.board.write_memory(0, image.address, &data)?,
+            Board::Shared(session) => session.board.write_memory(0, address, &data)?,
         }
     }
-    let ticks_per_second = match resolved.configuration.inputs.as_ref() {
+    let ticks_per_second = match resolved.inputs.as_ref() {
         Some(RunInputs::Xp4(inputs)) => inputs.ticks_per_second,
         _ => 54_000_000,
     };
+    let Board::Shared(session) = &mut board;
+    session.board.set_report_tick_rate(ticks_per_second);
+    if mode == Mode::Strict
+        && let Some(readiness) = body.rec_readiness.clone()
+    {
+        session.board.observe_shooting_screen(move |board| {
+            crate::rec_observation::shooting_screen(board, &readiness)
+        });
+    }
     Ok(Started {
         board,
         card_image,
@@ -599,6 +814,7 @@ struct Xp4Inputs<'a> {
     flash: Option<Vec<u8>>,
     card_files: Vec<(String, Vec<u8>)>,
     media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
+    second_card: Option<&'a crate::media::CardInsert>,
     mode: Mode,
     engine: RunEngine,
     quantum: usize,
@@ -621,7 +837,10 @@ fn xp4_session(resolved: &ResolvedConfiguration, inputs: Xp4Inputs<'_>) -> Resul
             registers: registers.clone(),
         })
         .collect();
-    let definition = xp4::catalog::definition(resolved, inputs.registers, inputs.labels)?;
+    let mut definition = xp4::catalog::definition(resolved, inputs.registers, inputs.labels)?;
+    if let Some(card) = inputs.second_card {
+        second_slot(&mut definition, &resolved.reference.body.id, card)?;
+    }
     let rate: (u64, u64) = serde_json::from_value(definition["instructions_per_tick"].clone())
         .map_err(|error| format!("XP4 instruction rate: {error}"))?;
     let rate = fujimod_catalog_configuration::RunInstructionRate {
@@ -661,6 +880,26 @@ fn xp4_session(resolved: &ResolvedConfiguration, inputs: Xp4Inputs<'_>) -> Resul
     .map(|(session, _)| session)
 }
 
+/// The run's card for SD slot 2 fills the second SD host of an XP4 board
+/// definition, as on XP5; without one the slot stays as the catalog declares it.
+fn second_slot(
+    definition: &mut Value,
+    body: &str,
+    card: &crate::media::CardInsert,
+) -> Result<(), String> {
+    if card.image.is_some() || !card.files.is_empty() || card.write_protected {
+        return Err(
+            "a card in SD slot 2 is an empty writable card on XP4; images and files go in slot 1"
+                .into(),
+        );
+    }
+    let host = definition["sd_hosts"]
+        .get_mut(1)
+        .ok_or_else(|| format!("body {body} has one SD card slot, not slot 2"))?;
+    host["card_absent"] = json!(!card.present);
+    Ok(())
+}
+
 /// A `--card-image` file and the medium read from it, before the caller's files were merged.
 struct CardImage {
     path: PathBuf,
@@ -669,13 +908,7 @@ struct CardImage {
 
 impl CardImage {
     fn write_back(&self, board: &Board) -> Result<usize, String> {
-        let current = match board {
-            Board::Shared(session) => match session.contacts.keys().next() {
-                Some(name) => session.card_medium(name)?,
-                None => xp4::shared::card_medium(session, 0)?,
-            },
-        };
-        self.write_back_medium(&current)
+        self.write_back_medium(&board.card_medium()?)
     }
 
     fn write_back_medium(
@@ -726,6 +959,29 @@ mod tests {
         fs::File,
         io::{Read, Seek, SeekFrom, Write},
     };
+
+    #[test]
+    fn a_run_card_for_slot_two_fills_the_second_sd_host_only() {
+        let hosts = || json!({"sd_hosts": [{"card_absent": false}, {"card_absent": true}]});
+        let mut filled = hosts();
+        let card = crate::media::CardInsert::default();
+        second_slot(&mut filled, "xt3", &card).unwrap();
+        assert_eq!(filled["sd_hosts"][0], hosts()["sd_hosts"][0]);
+        assert_eq!(filled["sd_hosts"][1], json!({"card_absent": false}));
+        let mut one = json!({"sd_hosts": [{"card_absent": false}]});
+        let error = second_slot(&mut one, "xe3", &card).unwrap_err();
+        assert_eq!(error, "body xe3 has one SD card slot, not slot 2");
+        let image = crate::media::CardInsert {
+            image: Some("card.img".into()),
+            ..Default::default()
+        };
+        assert!(second_slot(&mut hosts(), "xt3", &image).is_err());
+        let protected = crate::media::CardInsert {
+            write_protected: true,
+            ..Default::default()
+        };
+        assert!(second_slot(&mut hosts(), "xt3", &protected).is_err());
+    }
 
     fn sector_of(file: &mut File, lba: u64) -> Vec<u8> {
         let mut sector = vec![0; SECTOR];
@@ -814,6 +1070,40 @@ mod tests {
             "CMD_NOWHERE has no declared GPIO contact, ADC band or dial step"
         );
     }
+
+    #[test]
+    fn command_dial_step_schedules_a_shared_xp4_countdown_edge() {
+        let definition = serde_json::from_value(json!({
+            "ram_size": 65536,
+            "cores": 1,
+            "discovery": false,
+            "cbar": 0x2000_0000,
+            "countdown_timers": [0xfffc_1000u32, []],
+            "countdown_dials": [{
+                "name": "rear_command_dial",
+                "channel": 2,
+                "phase_ticks": 10,
+                "rest_phase": 0
+            }]
+        }))
+        .unwrap();
+        let (session, _) = xp4::shared::from_definition(
+            definition,
+            None,
+            Vec::new(),
+            Vec::new(),
+            RunEngine::Unicorn,
+        )
+        .unwrap();
+        let mut board = Board::Shared(Box::new(session));
+        let wire = KeyWire::resolve(&selection("xt3-511"), "CMD_RIGHT").unwrap();
+        board.key_input(&wire, false).unwrap();
+        let Board::Shared(session) = &board;
+        assert_eq!(session.board.next_device_deadline(), None);
+        board.key_input(&wire, true).unwrap();
+        let Board::Shared(session) = &board;
+        assert_eq!(session.board.next_device_deadline(), Some(10));
+    }
 }
 
 #[cfg(test)]
@@ -833,7 +1123,7 @@ mod shared_board_tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(1_000_000);
         let plan = PathBuf::from(path);
-        let document: Document = serde_json::from_slice(&std::fs::read(&plan).unwrap()).unwrap();
+        let document: PlanFile = serde_json::from_slice(&std::fs::read(&plan).unwrap()).unwrap();
         let directory = plan.parent().unwrap();
         let resolved = ResolvedConfiguration::bundled(&document.configuration_id).unwrap();
         let Plan::Xp4 { registers, labels } = document.board else {
@@ -853,6 +1143,7 @@ mod shared_board_tests {
                 flash,
                 card_files: Vec::new(),
                 media: Vec::new(),
+                second_card: None,
                 mode: Mode::Strict,
                 engine: RunEngine::Unicorn,
                 quantum: 1000,

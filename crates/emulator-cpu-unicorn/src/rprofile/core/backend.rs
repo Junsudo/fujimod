@@ -117,6 +117,9 @@ impl Cpu for Core {
     fn read_register(&self, r: Register, bytes: &mut [u8]) -> Result<usize, String> {
         self.execution.cpu.read_register(r, bytes)
     }
+    fn read_scalars(&self, registers: &[Register], values: &mut [u64]) -> Result<(), String> {
+        self.execution.cpu.read_scalars(registers, values)
+    }
     fn write_register(&self, r: Register, bytes: &[u8]) -> Result<(), String> {
         self.execution.cpu.write_register(r, bytes)
     }
@@ -410,7 +413,7 @@ impl Cpu for Core {
     }
     fn run(&self, request: Run) -> Result<Exit, ExecutionError> {
         let e = &self.execution;
-        let _guest_tick_scope = crate::rprofile::GuestTickScope::new();
+        let _guest_tick_scope = crate::GuestClockTickScope::new(e.policy.get());
         if e.active.get() {
             return Err("nested R-profile execution is refused".into());
         }

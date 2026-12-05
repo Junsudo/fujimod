@@ -16,13 +16,48 @@ use crate::provenance::Evidence;
     tsify(hashmap_as_object, missing_as_null)
 )]
 pub struct BodyHardware {
-    /// Named hardware profiles, selected explicitly by a run preset.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// The board: its device list and the controllers, imaging and controls
+    /// it models. A body has one, the same every time it is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         all(target_arch = "wasm32", not(target_os = "emscripten")),
-        tsify(type = "Record<string, BodyProfile>")
+        tsify(type = "BodyBoard | null")
     )]
-    pub profiles: BTreeMap<String, crate::profiles::BodyProfile>,
+    pub board: Option<crate::profiles::BodyBoard>,
+    /// The reset inputs the board rests at when it powers on: switch and pad
+    /// levels, battery and control ADC levels and the companion parts' replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "emscripten")),
+        tsify(type = "Record<string, unknown> | null")
+    )]
+    pub reset_inputs: Option<fujimod_catalog_run_inputs::HardwareReset>,
+    /// The processor's resting startup inputs: pad, ADC, power and serial
+    /// levels by block and part. Cable and card state here is the resting one;
+    /// a camera description connects or inserts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "emscripten")),
+        tsify(type = "RunInputs | null")
+    )]
+    pub inputs: Option<fujimod_catalog_run_inputs::RunInputs>,
+    /// Per-byte times of the control buses; none is measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bus_byte_times: Vec<fujimod_catalog_run_inputs::RunBusByteTime>,
+    /// Serial blocks emulated with the polled transport in place of their full model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polled_serial_blocks: Vec<String>,
+    /// Imaging input blocks whose word 15 reports idle while their run bit is
+    /// clear: an inferred stand-in the recording task waits for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_status_blocks: Vec<String>,
+    /// Serial blocks whose companion interrupt line is unknown and never
+    /// observed (no pending-register read); a raised interrupt reaches no input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unobserved_interrupt_blocks: Vec<String>,
+    /// SD clock dividers the stock driver programs; a faster clock than its step refuses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sd_clock_steps: Vec<fujimod_catalog_run_inputs::RunSdClockSteps>,
     /// Serial endpoints and their processor-side connections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serial_attachments: Vec<SerialAttachment>,
@@ -38,6 +73,9 @@ pub struct BodyHardware {
     /// The lens mount's serial controller, connector pads and mounted lens, when the body has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_mount: Option<LensMount>,
+    /// An XP4 SPI controller, its lens connector and its pad-to-GIC ready route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_lens_mount: Option<Xp4LensMount>,
     /// The sensor-shift stage, its position sensor's capture channel and its coil drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilizer: Option<StabilizerMount>,
@@ -149,6 +187,34 @@ pub struct LensMount {
     pub lens_part_id: Option<String>,
 }
 
+/// An XP4 X-mount connector, with ready wired through its GPIO bank.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct Xp4LensMount {
+    /// SoC SPI controller carrying X-mount commands.
+    pub controller_id: String,
+    pub detect_connection_id: String,
+    pub sense_connection_ids: Vec<String>,
+    pub supply_connection_ids: [String; 2],
+    /// Connection carrying the ready GPIO pad and its GIC interrupt.
+    pub ready_connection_id: String,
+    pub lens_part_id: String,
+    pub mounted: bool,
+    /// MISO level when the lens is not driving the bus.
+    pub miso_high: bool,
+    /// The lens supplies follow the supply pads' data register alone. Otherwise a pad set in either of its
+    /// bank's first two registers counts as driven.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supply_data_only: bool,
+}
+
 /// How a sensor-shift stage is wired: its position sensor and its coil drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -196,11 +262,74 @@ pub struct GpioFeedback {
 impl BodyHardware {
     /// Validate installed parts and all physical connection identities.
     pub fn validate(&self, body: &crate::reference::Body) -> Result<(), String> {
-        for (id, profile) in &self.profiles {
-            fujimod_catalog_identity::validate_id(id)?;
-            if let Some(graph) = &profile.graph {
+        if let Some(board) = &self.board {
+            if let Some(graph) = &board.graph {
                 graph.validate()?;
             }
+            for (id, inputs) in &board.native_device_inputs {
+                fujimod_catalog_identity::validate_id(id)?;
+                inputs.validate()?;
+            }
+        }
+        if let Some(inputs) = &self.inputs {
+            inputs.validate()?;
+            if let fujimod_catalog_run_inputs::RunInputs::Exr2(inputs) = inputs
+                && (inputs.settings.is_some()
+                    || inputs.first_start.is_some()
+                    || inputs.usb.connected
+                    || inputs.card.present)
+            {
+                return Err(format!(
+                    "body {} resting inputs declare settings, a first start, a connected cable \
+                     or an inserted card; those belong to the camera description",
+                    body.id
+                ));
+            }
+        }
+        if let Some(linked) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_storage_dma_linked.as_ref())
+        {
+            linked
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(audio) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_storage_dma_audio.as_ref())
+        {
+            audio
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(timing) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_sensor_frame_timing.as_ref())
+        {
+            timing
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(video) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_video.as_ref())
+        {
+            video
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(develop) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_still_develop.as_ref())
+        {
+            develop
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
         }
         let connection = |id: &str| {
             body.connections
@@ -265,6 +394,21 @@ impl BodyHardware {
                 return Err(format!(
                     "body {} mounts an uninstalled lens {lens}",
                     body.id
+                ));
+            }
+        }
+        if let Some(mount) = &self.xp4_lens_mount {
+            for id in std::iter::once(&mount.detect_connection_id)
+                .chain(&mount.sense_connection_ids)
+                .chain(&mount.supply_connection_ids)
+                .chain(std::iter::once(&mount.ready_connection_id))
+            {
+                connection(id)?;
+            }
+            if !body.parts.contains(&mount.lens_part_id) {
+                return Err(format!(
+                    "body {} mounts an uninstalled lens {}",
+                    body.id, mount.lens_part_id
                 ));
             }
         }
@@ -374,7 +518,7 @@ pub enum PeripheralPart {
         /// Emulated lens preset.
         preset: String,
         /// Lens-type pattern the sense pads read before power.
-        sense_unpowered: [bool; 3],
+        sense_unpowered: Vec<bool>,
         /// From both supplies high until the lens pulls ready low.
         startup_us: u64,
         /// From then until the lens releases ready high.

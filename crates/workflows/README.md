@@ -53,8 +53,9 @@ leave USB and return.
 
 The schema also carries X-Processor 4 message requests (schema 3). Those
 publish no power-off and state `runtime_qualified: false`, so `restart::request`
-refuses them before any write instead of sending a request whose return path
-never ran.
+refuses them before any write. The X-E4 2.01 power-off is located but withheld,
+because its only alarm boot resumes interval timer shooting and can press the
+shutter.
 
 Python exposes it as `AsyncSession.request_restart(profile_json, recover)` with
 profiles from `fujimod.catalog.restart_profiles()`; JavaScript as
@@ -195,6 +196,10 @@ bytes of each requested page. The caller supplies the stock register reader
 `(page, output, event_mode, timeout)` and code checks that pin it; they are
 verified with the payload's checks before any callback is published. The
 `flash_backup` example reads them with `--execute --spare=REQUEST`.
+`flash::read_pages` reads the corrected main bytes of each requested page with
+one stock page-reader call per page and returns the pages whose call reported
+an ECC failure, so an erased neighbor in a burst cannot flag them. The example
+reads them with `--execute --pages=REQUEST`.
 
 JavaScript exposes `Session.prepareServiceSession`, `backupFlash` and
 `dumpState`; each holds the session lease for the complete workflow, including

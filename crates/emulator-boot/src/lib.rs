@@ -21,16 +21,20 @@ pub mod patch;
 mod png_writer;
 use fujimod_emulator_board_graph as graph;
 mod exr2;
+#[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+mod rec_observation;
 mod x70;
 #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
 pub mod xp5;
+#[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+pub mod xp5_rec;
 pub mod xpp;
 
 pub use firmware_file::FirmwareFile;
 use fujimod_catalog::reference::PartModel;
 use fujimod_catalog_assets::Content;
 use fujimod_catalog_configuration::{
-    Exr2RunInputs, RunExecution, RunInputs, RunPurpose, RunScene, RunStart,
+    Exr2RunInputs, RunCpuBackend, RunExecution, RunInputs, RunPurpose, RunScene, RunStart,
 };
 use fujimod_catalog_resolution::ResolvedConfiguration;
 use fujimod_emulator::board::{
@@ -49,6 +53,37 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+
+/// Select the exact native JIT for strict EXR II, XP4, and X-Processor Pro startup.
+/// The caller applies this preference only when the run can use exact scheduling.
+pub fn prefer_dynarmic(resolved: &mut ResolvedConfiguration) -> Result<(), String> {
+    if factory::dynarmic_available()
+        && matches!(resolved.reference.soc.id.as_str(), "exr2" | "xp4" | "xpp")
+        && resolved
+            .configuration
+            .preset
+            .as_ref()
+            .is_none_or(|preset| preset.factory_options.cpu_backend.is_none())
+    {
+        resolved.override_cpu_backend(RunCpuBackend::Dynarmic)?;
+    }
+    Ok(())
+}
+
+/// The CPU backend selected by the run configuration and host capabilities.
+pub fn cpu_backend(resolved: &ResolvedConfiguration) -> RunCpuBackend {
+    #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+    if resolved.reference.soc.id == "xp5" {
+        return fujimod_emulator_xp5_board::boot::companion_backend(
+            resolved
+                .configuration
+                .preset
+                .as_ref()
+                .and_then(|preset| preset.factory_options.cpu_backend),
+        );
+    }
+    resolved.configuration.cpu_backend()
+}
 
 /// Every binary input location is supplied by the embedding program.
 #[derive(Clone, Debug)]
@@ -176,7 +211,9 @@ struct FirstStart {
 }
 /// A fully resolved run assembled before loading caller files or creating CPUs.
 pub struct Prepared {
-    resolved: ResolvedConfiguration,
+    // Boxed: the resolved configuration is about 19 KB, and every move of a
+    // Prepared value would otherwise copy it on the stack.
+    resolved: Box<ResolvedConfiguration>,
     execution: factory::Graph,
     execution_value: Value,
     plan: Plan,
@@ -227,7 +264,7 @@ fn first_start(
 fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
     let configuration = &resolved.configuration;
     configuration.validate(&configuration.id)?;
-    fujimod_catalog_resolution::validate_selection(configuration, &resolved.reference)?;
+    resolved.validate()?;
     match configuration.purpose {
         RunPurpose::RomBoot => (),
         RunPurpose::ServiceSession => {
@@ -243,7 +280,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             return Err("native X70 boot does not support shutdown runs".into());
         }
     }
-    match configuration.start {
+    match resolved.start {
         RunStart::Rom => (),
         RunStart::Loader => {
             return Err("native X70 boot does not support loader-start configurations".into());
@@ -255,7 +292,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             return Err("native X70 boot does not support setup-start configurations".into());
         }
     }
-    let inputs = match configuration.inputs.as_ref() {
+    let inputs = match resolved.inputs.as_ref() {
         Some(RunInputs::Exr2(inputs)) => Some(inputs),
         Some(RunInputs::Xp4(_)) => {
             return Err("native X70 boot does not support XP4 startup inputs".into());
@@ -307,13 +344,10 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
     )
     .map_err(|error| format!("firmware observation facts: {error}"))?;
     let quantum = execution_policy.quantum;
-    let board_ticks_per_second = configuration
-        .inputs
-        .as_ref()
-        .and_then(|inputs| match inputs {
-            RunInputs::Xp5(inputs) => Some(inputs.ticks_per_second),
-            RunInputs::Exr2(_) | RunInputs::Xp4(_) => None,
-        });
+    let board_ticks_per_second = resolved.inputs.as_ref().and_then(|inputs| match inputs {
+        RunInputs::Xp5(inputs) => Some(inputs.ticks_per_second),
+        RunInputs::Exr2(_) | RunInputs::Xp4(_) => None,
+    });
     let dram_address_space_limit_bytes = resolved.dram_address_space_limit_bytes()?;
     let execution = graph::assemble(
         &resolved.reference,
@@ -327,16 +361,18 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
         &execution,
         execution_policy.instructions_per_tick,
     );
-    let (plan, devices_value, scene) = if construction {
+    let (plan, devices_value, scene, sensor_rgb) = if construction {
         exr2::assemble(&resolved, scene_input)?
     } else {
-        x70::assemble(
+        let (plan, devices_value, scene) = x70::assemble(
             &resolved.reference,
             configuration,
+            resolved.start,
             dram_address_space_limit_bytes,
             inputs.ok_or("native X70 boot requires declared startup inputs")?,
             scene_input,
-        )?
+        )?;
+        (plan, devices_value, scene, None)
     };
     plan.validate_reset_outputs(
         &execution
@@ -355,7 +391,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             })
             .collect::<Vec<_>>(),
     )?;
-    let generated_assets = scene_input
+    let mut generated_assets = scene_input
         .generated_assets
         .iter()
         .map(|asset| {
@@ -366,6 +402,13 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if let Some(rgb) = sensor_rgb {
+        generated_assets.push(Generated {
+            name: exr2::SENSOR_FRAMES.into(),
+            size: rgb.len(),
+            pattern: rgb,
+        });
+    }
     let mut core_indexes = BTreeMap::new();
     for (index, processor) in resolved.reference.soc.processors.iter().enumerate() {
         core_indexes.insert(processor.id.as_str(), index);
@@ -419,10 +462,8 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
             })
         }
         None => resolved
-            .configuration
-            .preset
-            .as_ref()
-            .and_then(|preset| preset.mcu.as_ref())
+            .board()
+            .and_then(|board| board.mcu.as_ref())
             .map(|mcu| {
                 Ok::<Mcu, String>(Mcu {
                     node: mcu.node.clone(),
@@ -462,7 +503,7 @@ fn prepared(resolved: ResolvedConfiguration) -> Result<Prepared, String> {
         address: rom_identity.address,
     };
     Ok(Prepared {
-        resolved,
+        resolved: Box::new(resolved),
         execution,
         execution_value,
         plan,
@@ -907,6 +948,65 @@ fn session_quantum(session: &Session) -> Result<usize, String> {
         .ok_or_else(|| "configuration declares no positive scheduler quantum".into())
 }
 
+/// The startup path a run configuration's processor opens through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPath {
+    /// EXR II: the board is built from declared startup inputs or the body's
+    /// device list, and starts at the boot ROM.
+    Exr2,
+    /// X-Processor 5: the shared session's boot manifest and its start kind.
+    Xp5,
+    /// X-Processor 4 and X-Processor Pro: an application startup plan.
+    Application,
+}
+
+/// Which startup path a configuration opens through, or why none can open it
+/// yet.
+pub fn startup_path(resolved: &ResolvedConfiguration) -> Result<StartupPath, String> {
+    if is_exr2_run(resolved) {
+        return Ok(StartupPath::Exr2);
+    }
+    let soc = resolved.reference.soc.id.as_str();
+    match (resolved.inputs.as_ref(), soc) {
+        (Some(RunInputs::Xp5(_)), _) => Ok(StartupPath::Xp5),
+        (Some(RunInputs::Xp4(_)) | None, "xp4" | "xpp") => Ok(StartupPath::Application),
+        (None, "exr2") => Err(format!(
+            "body {} has no device list yet",
+            resolved.reference.body.id
+        )),
+        (None, "xp5") => Err(format!(
+            "body {} declares no XP5 startup inputs yet",
+            resolved.reference.body.id
+        )),
+        _ => Err(format!(
+            "{} cannot be opened as a camera",
+            resolved.configuration.id
+        )),
+    }
+}
+
+/// Whether a startup reads the firmware's boot ROM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRomUse {
+    /// The start runs the boot ROM.
+    Required,
+    /// The start runs the boot ROM when one is given, and a catalog hand-off
+    /// otherwise.
+    Optional,
+    /// The start does not run the boot ROM and refuses one.
+    Unused,
+}
+
+/// Whether a configuration's start reads the boot ROM.
+#[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
+pub fn boot_rom_use(resolved: &ResolvedConfiguration) -> Result<BootRomUse, String> {
+    Ok(match startup_path(resolved)? {
+        StartupPath::Exr2 => BootRomUse::Required,
+        StartupPath::Application => BootRomUse::Unused,
+        StartupPath::Xp5 => xp5::boot_rom_use(&resolved.configuration.firmware_id, resolved.start),
+    })
+}
+
 /// The files a host has for a camera. [`open_request`] uses the ones the
 /// configuration's processor needs and refuses a missing one, so a host never
 /// selects startup inputs by processor generation.
@@ -919,10 +1019,13 @@ pub struct Request {
     pub settings: Option<std::path::PathBuf>,
     /// Directory of the camera's NAND sections, for a run whose settings name a camera.
     pub camera: Option<std::path::PathBuf>,
-    /// The application startup plan of an X-Processor Pro body.
+    /// The application startup plan of an X-Processor 4 or X-Processor Pro body.
     pub application_plan: Option<std::path::PathBuf>,
-    pub card_files: Vec<(String, std::path::PathBuf)>,
+    /// Cards by SD slot (1, and 2 on a body with a second slot). A slot
+    /// without an entry keeps the card the run declares.
+    pub cards: BTreeMap<u8, media::CardInsert>,
     pub discovery: bool,
+    pub execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
     /// Guest ticks the modeled SD card host charges for each data transfer.
     /// Absence keeps the run's catalog value.
     pub sd_card_transfer_ticks: Option<u64>,
@@ -930,101 +1033,139 @@ pub struct Request {
     pub card_layout: Option<CardLayout>,
     /// The modeled SD host's initialization fault, in place of none.
     pub card_initialization_fault: Option<serde_json::Value>,
+    /// Named camera settings the firmware's settings record writes before the
+    /// first instruction (XP5 user profile, XP4 journal). EXR II runs take
+    /// theirs through the run's power-on settings.
+    pub camera_settings: BTreeMap<String, String>,
+    /// The EXR II camera clock at power-on, in seconds since 2000.
+    pub clock_seconds_2000: Option<u32>,
+    /// A scene document the sensor sees, in place of the run's.
+    pub scene: Option<std::path::PathBuf>,
 }
 
 /// Open any configuration `open` supports from a host's files.
 #[cfg(all(feature = "xp5-startup", not(target_arch = "wasm32")))]
-pub fn open_request(resolved: ResolvedConfiguration, request: Request) -> Result<Camera, String> {
+pub fn open_request(
+    mut resolved: ResolvedConfiguration,
+    request: Request,
+) -> Result<Camera, String> {
+    let path = startup_path(&resolved)?;
+    if request.clock_seconds_2000.is_some() && path != StartupPath::Exr2 {
+        return Err(format!(
+            "the camera clock of {} is not modeled yet",
+            resolved.reference.soc.id
+        ));
+    }
+    if request.scene.is_some() && path == StartupPath::Application {
+        return Err("an application-profile start takes no scene document yet".into());
+    }
     // EXR II cards are formatted after the board opens; other starts build
     // their loader card from the files.
-    if (request.sd_card_transfer_ticks.is_some() || request.card_layout.is_some())
-        && !is_exr2_run(&resolved)
+    if (request.sd_card_transfer_ticks.is_some()
+        || request.card_layout.is_some()
+        || request.card_initialization_fault.is_some())
+        && path != StartupPath::Exr2
     {
         return Err("SD card options apply only to EXR II runs".into());
     }
-    let mut card_after_open = Vec::new();
-    // A run whose body profile exports its native construction carries the
-    // reset values as catalog data, so it may declare no startup inputs.
-    let inputs = if is_exr2_run(&resolved) {
-        StartupInputs::Exr2 {
-            options: Options {
-                update: request.update,
-                boot_rom: request.boot_rom.ok_or("this camera needs its boot ROM")?,
-                nand: request.nand,
-                settings: request.settings,
-                clock_seconds_2000: None,
-                preferred_languages: Vec::new(),
-                camera: request.camera,
-                access_point: None,
-                capability_reply: None,
-                sd_card_transfer_ticks: request.sd_card_transfer_ticks,
-                card_layout: request.card_layout.clone(),
-                card_initialization_fault: request.card_initialization_fault.clone(),
-            },
-            mode: {
-                card_after_open = request.card_files;
-                discovery_mode(request.discovery)
-            },
-        }
-    } else {
-        match resolved.configuration.inputs.as_ref() {
-            Some(RunInputs::Xp5(_)) => StartupInputs::Xp5(xp5::Startup {
-                update: request.update,
-                manifest: None,
-                boot_rom: request.boot_rom,
-                card_image: None,
-                card_files: request.card_files,
-                second_card_image: None,
-                second_card_files: Vec::new(),
-                scene: None,
-                output: None,
-                mode: discovery_mode(request.discovery),
-                quantum: None,
-                camera_settings: Default::default(),
-                flash_seeds: Vec::new(),
-            }),
-            _ if resolved.reference.soc.id == "xpp" => {
-                StartupInputs::Application(application::Startup {
-                    update: request.update,
-                    plan: request
-                        .application_plan
-                        .ok_or("this camera needs its application startup plan")?,
-                    discovery: request.discovery,
-                    quantum: None,
-                    card_image: None,
-                    card_files: request.card_files,
-                    camera_settings: Default::default(),
-                })
-            }
-            _ => {
+    let mut cards = request.cards;
+    let mut card_after_open = None;
+    let inputs = match path {
+        StartupPath::Exr2 => {
+            if let Some(slot) = cards.keys().find(|slot| **slot != 1) {
                 return Err(format!(
-                    "{} cannot be opened as a camera",
-                    resolved.configuration.id
+                    "body {} has one SD card slot, not slot {slot}",
+                    resolved.reference.body.id
                 ));
             }
+            if !request.camera_settings.is_empty() {
+                return Err(
+                    "EXR II camera settings are the run's power-on settings, not startup files"
+                        .into(),
+                );
+            }
+            card_after_open = cards.remove(&1);
+            if let Some(scene) = &request.scene {
+                host::set_exr2_scene(&mut resolved, scene)?;
+            }
+            StartupInputs::Exr2 {
+                options: Options {
+                    update: request.update,
+                    boot_rom: request.boot_rom.ok_or("this camera needs its boot ROM")?,
+                    nand: request.nand,
+                    settings: request.settings,
+                    clock_seconds_2000: request.clock_seconds_2000,
+                    preferred_languages: Vec::new(),
+                    camera: request.camera,
+                    access_point: None,
+                    capability_reply: None,
+                    sd_card_transfer_ticks: request.sd_card_transfer_ticks,
+                    card_layout: request.card_layout.clone(),
+                    card_initialization_fault: request.card_initialization_fault.clone(),
+                },
+                mode: discovery_mode(request.discovery),
+            }
+        }
+        StartupPath::Xp5 => StartupInputs::Xp5(xp5::Startup {
+            update: request.update,
+            manifest: None,
+            boot_rom: request.boot_rom,
+            cards,
+            scene: request.scene,
+            output: None,
+            mode: discovery_mode(request.discovery),
+            execution_policy: request.execution_policy,
+            quantum: None,
+            camera_settings: request.camera_settings,
+            flash_seeds: Vec::new(),
+        }),
+        StartupPath::Application => {
+            if let Some(slot) = cards.keys().find(|slot| !matches!(slot, 1 | 2)) {
+                return Err(format!(
+                    "body {} has SD card slots 1 and 2 at most, not slot {slot}",
+                    resolved.reference.body.id
+                ));
+            }
+            let second_card = cards.remove(&2);
+            let card = cards.remove(&1).unwrap_or_default();
+            if !card.present || card.write_protected {
+                return Err(
+                    "an application-profile start always has a writable card in its slot".into(),
+                );
+            }
+            StartupInputs::Application(application::Startup {
+                update: request.update,
+                plan: request.application_plan,
+                discovery: request.discovery,
+                quantum: None,
+                card_image: card.image,
+                card_files: card.files,
+                second_card,
+                camera_settings: request.camera_settings,
+            })
         }
     };
     let mut camera = open(resolved, inputs)?;
-    media::attach(&mut camera.session, None, &card_after_open)?;
+    if let Some(card) = card_after_open {
+        media::insert(&mut camera.session, &card)?;
+    }
     Ok(camera)
 }
 
 /// Open a supported configured board from caller-selected files.
 pub fn open(resolved: ResolvedConfiguration, inputs: StartupInputs) -> Result<Camera, String> {
     let exr2_run = is_exr2_run(&resolved);
-    let exr2_ticks = match resolved.configuration.inputs.as_ref() {
+    let exr2_ticks = match resolved.inputs.as_ref() {
         Some(RunInputs::Exr2(inputs)) => Some(inputs.mcu.rtc.ticks_per_second),
         None if exr2_run => Some(
             resolved
-                .configuration
-                .preset
-                .as_ref()
-                .and_then(|preset| preset.ticks_per_second)
+                .board()
+                .and_then(|board| board.ticks_per_second)
                 .ok_or("EXR II run without startup inputs declares no board timer rate")?,
         ),
         _ => None,
     };
-    match (resolved.configuration.inputs.as_ref(), inputs) {
+    match (resolved.inputs.as_ref(), inputs) {
         (_, StartupInputs::Exr2 { options, mode }) if exr2_run => {
             let session = open_exr2(resolved, options, mode)?;
             let quantum = session_quantum(&session)?;
@@ -1069,10 +1210,8 @@ pub fn open(resolved: ResolvedConfiguration, inputs: StartupInputs) -> Result<Ca
 /// Whether a configuration runs on EXR II, either from declared startup inputs
 /// or from a body construction that carries its reset values.
 fn is_exr2_run(resolved: &ResolvedConfiguration) -> bool {
-    matches!(
-        resolved.configuration.inputs.as_ref(),
-        Some(RunInputs::Exr2(_))
-    ) || (resolved.configuration.inputs.is_none() && exr2::available(resolved))
+    matches!(resolved.inputs.as_ref(), Some(RunInputs::Exr2(_)))
+        || (resolved.inputs.is_none() && exr2::available(resolved))
 }
 
 /// Optional instruction-entry trace shared by native boot workflows.
@@ -1104,12 +1243,71 @@ impl TraceOutput {
 
 /// Restore a portable snapshot into a session built from the same inputs.
 pub fn load_snapshot(session: &mut Session, path: &Path) -> Result<(), String> {
-    let mut restore = || -> Result<(), String> {
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let point = session.import_snapshot(&bytes)?;
-        session.restore(&point)
-    };
-    restore().map_err(|error| format!("{}: {error}", path.display()))
+    SnapshotFile::read(path)?.restore(session)
+}
+
+/// A portable snapshot opened once so a caller can choose the CPU backend
+/// before constructing the session that will restore it.
+pub struct SnapshotFile {
+    path: PathBuf,
+    state: fujimod_emulator_devices::checkpoint::Checkpoint,
+}
+
+impl SnapshotFile {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let state = fujimod_emulator_devices::checkpoint::Checkpoint::from_bytes(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            path: path.into(),
+            state,
+        })
+    }
+
+    pub fn cpu_backend(&self) -> Result<RunCpuBackend, String> {
+        let definition = fujimod_emulator_session::checkpoint::Snapshot::definition(&self.state)
+            .map_err(|error| format!("{}: {error}", self.path.display()))?;
+        // XP5 definitions describe the SoC wiring. The companion snapshot
+        // identifies its actual backend independently of the A53 backend.
+        let dynarmic_m4 = definition
+            .pointer("/execution/kind")
+            .and_then(Value::as_str)
+            == Some("xp5")
+            && self.state.children()[0]
+                .blobs()
+                .iter()
+                .any(|blob| blob.starts_with(b"dynarmic-m4-"));
+        let dynarmic = definition
+            .pointer("/execution/processors")
+            .and_then(Value::as_array)
+            .is_some_and(|processors| {
+                processors
+                    .iter()
+                    .any(|processor| processor["cpu_backend"] == "dynarmic")
+            });
+        Ok(if dynarmic || dynarmic_m4 {
+            RunCpuBackend::Dynarmic
+        } else {
+            RunCpuBackend::Unicorn
+        })
+    }
+
+    pub fn execution_policy(&self) -> Result<fujimod_emulator_cpu::ExecutionPolicy, String> {
+        fujimod_emulator_session::checkpoint::Snapshot::definition(&self.state)
+            .and_then(|_| {
+                fujimod_emulator::board::keyframe::Keyframe::portable_policy(
+                    &self.state.children()[0],
+                )
+            })
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+
+    pub fn restore(self, session: &mut Session) -> Result<(), String> {
+        session
+            .import_checkpoint(&self.state)
+            .and_then(|point| session.restore(&point))
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
 }
 
 /// Write a portable snapshot of the current session boundary.
@@ -1443,7 +1641,7 @@ fn open_prepared_epoch(
     if let Some(packet_bytes) = &settings {
         settings_packet(&mut devices, prepared.mcu.as_ref(), packet_bytes)?;
     }
-    let declared = match prepared.resolved.configuration.inputs.as_ref() {
+    let declared = match prepared.resolved.inputs.as_ref() {
         Some(RunInputs::Exr2(inputs)) => inputs.settings.clone(),
         _ => prepared
             .resolved
@@ -1589,7 +1787,7 @@ fn open_prepared_epoch(
         epoch.as_ref().map_or(0, |e| e.0),
         &mut RefuseAdapters,
     )?;
-    let bus = Bus::from_graph(mode, built.graph)?;
+    let bus = Bus::from_graph(mode, built.graph)?.shared;
     let mut options = factory::Options::new(prepared.execution_policy.engine);
     if epoch.is_none()
         && let Some(byte) = ram_fill
@@ -1600,6 +1798,7 @@ fn open_prepared_epoch(
         options = options.with_epoch(tick, counts);
     }
     let mut board = graph.build(options, bus, None)?;
+    board.set_report_tick_rate(EXR2_TICKS_PER_SECOND);
     for controller in built.core_interrupts {
         board.configure_core_interrupts(
             controller.core,
@@ -1678,6 +1877,12 @@ fn observe(session: &Session, spec: &Prepared, presses: usize) -> Result<RecRepo
             .transpose()?
             .unwrap_or(0)
             != 0;
+    let scanout_instance = presented_instances(&session.scanout_state(&o.scanout)?)
+        .into_iter()
+        .next();
+    if scanout_instance.is_some() {
+        session.board.note_first_frame();
+    }
     Ok(RecReport {
         status: "running".into(),
         instructions: session.board.instruction_counts().iter().sum(),
@@ -1690,9 +1895,7 @@ fn observe(session: &Session, spec: &Prepared, presses: usize) -> Result<RecRepo
         pending,
         setup_presses: presses,
         translation_cache_size_bytes: session.board.translation_cache_size_bytes(),
-        scanout_instance: presented_instances(&session.scanout_state(&o.scanout)?)
-            .into_iter()
-            .next(),
+        scanout_instance,
         failure: None,
         discovery_callee_stubs: session.board.discovery_callee_stubs(),
     })
@@ -2013,6 +2216,7 @@ fn to_rec_inner(
             && presented
         {
             report.status = "rec".into();
+            session.board.note_shooting_screen();
             return Ok(report);
         }
         let result = if driver.automatic_setup
@@ -2028,7 +2232,7 @@ fn to_rec_inner(
                 .is_some_and(|first_start| confirmations < first_start.max_presses)
         {
             let start = spec.first_start.as_ref().expect("checked above");
-            let inputs = match spec.resolved.configuration.inputs.as_ref() {
+            let inputs = match spec.resolved.inputs.as_ref() {
                 Some(RunInputs::Exr2(inputs)) => inputs,
                 _ => return Err("first start requires EXR II run inputs".into()),
             };
@@ -2126,6 +2330,7 @@ pub fn status(session: &Session) -> Result<RecReport, String> {
         && !report.pending
         && presented
     {
+        session.board.note_shooting_screen();
         "rec"
     } else if report.failure.is_some() {
         "stopped"
@@ -2222,7 +2427,7 @@ pub fn lcd_frames(
             .height
             .try_into()
             .map_err(|_| "frame height exceeds u32")?,
-        rgba,
+        rgba: rgba.into(),
     }])
 }
 

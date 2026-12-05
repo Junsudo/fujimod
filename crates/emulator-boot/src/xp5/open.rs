@@ -520,6 +520,7 @@ fn rom_boot_state(state: &BootState, rom: &RomStart) -> Result<BootState, String
         base: 0xff90_e000,
         size: 4,
         kind: "boot-control".into(),
+        domain: None,
         options,
     });
     let mut fragment = rom_start::Fragment::bundled()?;
@@ -753,6 +754,7 @@ pub(crate) fn open_from(
     scene_override: Option<&Path>,
     run_directory: Option<&Path>,
     mode: Mode,
+    execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
     quantum_override: Option<usize>,
     rom: Option<&RomStart>,
     loader_cards: &[super::loader_card::LoaderCard],
@@ -795,7 +797,7 @@ pub(crate) fn open_from(
         .as_ref()
         .and_then(|layouts| layouts.profiles.get(firmware_profile_id))
         .ok_or_else(|| format!("firmware has no startup profile {firmware_profile_id}"))?;
-    let ticks_per_second = match resolved.configuration.inputs.as_ref() {
+    let ticks_per_second = match resolved.inputs.as_ref() {
         Some(RunInputs::Xp5(inputs)) => inputs.ticks_per_second,
         _ => return Err("X100VI run configuration has no XP5 inputs".into()),
     };
@@ -907,7 +909,7 @@ pub(crate) fn open_from(
         .map(|region| region.base)
         .ok_or("SoC declares no body DRAM region")?;
     let dram_limit = memory.dram_end_from(dram_base)?;
-    if let Some(space) = &resolved.configuration.dram_address_space
+    if let Some(space) = &resolved.reference.firmware.dram_address_space
         && space.limit_bytes != dram_limit
     {
         return Err(format!(
@@ -917,12 +919,13 @@ pub(crate) fn open_from(
         ));
     }
     let reference = &resolved.reference;
+    let backend = crate::cpu_backend(resolved);
     let mut execution = graph::assemble_with_starts(
         reference,
         dram_limit,
         run.instructions_per_tick,
         Some(ticks_per_second),
-        resolved.configuration.cpu_backend(),
+        backend,
         &startup.processors,
     )?;
     // The XP5 catalog currently declares the companion's translated views;
@@ -1259,7 +1262,7 @@ pub(crate) fn open_from(
         "quantum": quantum,
         "execution": {"kind":"xp5"},
         "run_scene": run_scene,
-        "startup": resolved.configuration.start,
+        "startup": resolved.start,
         "boot_wiring_sha256": wiring_sha256,
         "update_sha256": firmware.source_sha256
     });
@@ -1368,11 +1371,13 @@ pub(crate) fn open_from(
         dials,
         resources,
         engine: run.engine,
+        execution_policy,
         interrupts,
         aprofile,
         images,
         scene,
     })?;
+    session.board.set_report_tick_rate(ticks_per_second);
     if let Some((options, names)) = panel {
         fujimod_emulator_xp5_board::panel::connect(
             &mut session,
@@ -1688,7 +1693,7 @@ label = "NO NAME"
         let card = super::super::loader_card::LoaderCard::load(
             super::super::loader_card::SLOT,
             None,
-            &[("FWUP0036.DAT".into(), file)],
+            &[("FWUP0036.DAT".into(), file.into())],
         )
         .unwrap()
         .unwrap();

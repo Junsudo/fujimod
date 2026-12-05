@@ -90,6 +90,7 @@ members = [
   "crates/emulator-parts-wifi",
   "crates/emulator-parts-controls",
   "crates/emulator-parts-sensor",
+  "crates/emulator-parts-word-registers",
   "crates/emulator-parts-lens",
   "crates/emulator-storage",
   "crates/emulator-preparation",
@@ -154,6 +155,7 @@ publish = false
 license = "GPL-2.0-only"
 
 [workspace.dependencies]
+arc-swap = "1.9.5"
 fujimod-framebuffer-xp5 = { path = "crates/framebuffer-xp5", version = "0.1.0" }
 fujimod-framebuffer-xp4 = { path = "crates/framebuffer-xp4", version = "0.1.0" }
 fujimod-framebuffer-xpp = { path = "crates/framebuffer-xpp", version = "0.1.0" }
@@ -221,6 +223,7 @@ fujimod-emulator-parts-io = { path = "crates/emulator-parts-io", version = "0.1.
 fujimod-emulator-parts-wifi = { path = "crates/emulator-parts-wifi", version = "0.1.0" }
 fujimod-emulator-parts-controls = { path = "crates/emulator-parts-controls", version = "0.1.0" }
 fujimod-emulator-parts-sensor = { path = "crates/emulator-parts-sensor", version = "0.1.0" }
+fujimod-emulator-parts-word-registers = { path = "crates/emulator-parts-word-registers", version = "0.1.0" }
 fujimod-emulator-parts-lens = { path = "crates/emulator-parts-lens", version = "0.1.0" }
 fujimod-emulator-storage = { path = "crates/emulator-storage", version = "0.1.0" }
 fujimod-emulator-preparation = { path = "crates/emulator-preparation", version = "0.1.0" }
@@ -262,6 +265,7 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 base64 = "0.23"
 serde = "1"
 serde_json = "1"
+serde_path_to_error = "0.1"
 schemars = "1.2.3"
 ciborium = "0.2"
 smoltcp = { version = "0.12", default-features = false, features = [
@@ -303,7 +307,7 @@ futures-channel = "0.3"
 # fast as one unit did and cut an emulator-device rebuild from about 1,040 to
 # 260 CPU seconds; ThinLTO keeps cross-crate inlining (without it the boot took
 # 7% more CPU). CI's rust-cache disables incremental compilation.
-# Every optimized local build: `cargo build --release`, the Python extension,
+# Fast optimized development builds: `cargo build --release`, the Python extension,
 # and the worker share this one set of artifacts. FujiMod crates use
 # opt-level 2 without LTO and with incremental compilation, dependencies
 # opt-level 3. A device edit rebuilds the X70 boot binary in about 9 CPU
@@ -342,10 +346,8 @@ lto = "thin"
 codegen-units = 16
 strip = "debuginfo"
 
-# The native emulator executable for long boots: `cargo build --profile release-emulator
-# -p fujimod-emulator-cli --bin fujimod-emulator` (output in target/release-emulator). ThinLTO
-# inlines the execution core across crates, which `release` cannot. A separate profile, because
-# its builds are slower and `release` is tuned for fast rebuilds of every other artifact.
+# The native `mise run emulator-build -- --pgo` uses ThinLTO and Rust PGO together.
+# Keep its slower builds separate from fast `release` development builds.
 [profile.release-emulator]
 inherits = "release"
 opt-level = 3
