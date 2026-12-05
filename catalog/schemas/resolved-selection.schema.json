@@ -5038,6 +5038,13 @@
           },
           "type": "array"
         },
+        "frame_end_stop_blocks": {
+          "description": "MOVDC blocks that finish the frame in progress when the start bit is cleared (cause bit\n0 at its end, no next frame) instead of dropping it: the stop the firmware's frame count\nwaits for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "idle_status_blocks": {
           "description": "Imaging input blocks whose word 15 reports idle while their run bit is\nclear: an inferred stand-in the recording task waits for.",
           "items": {
@@ -5239,7 +5246,7 @@
     },
     "BootFlag": {
       "additionalProperties": false,
-      "description": "A byte the alarm boot tests for a normal boot. Without the bit, the wake\ntakes a boot that never reaches USB. The restart sets the bit before the\nrequest; the power-off publishes it and the firmware clears it after the\nwake.",
+      "description": "A byte the alarm boot tests for a normal boot. Without the bit, the wake\ntakes a boot that never reaches USB. The restart sets the bit before the\nrequest and the firmware clears it after the wake. Where the power-off\ndoes not store the byte itself, `publish` names the stock call that does.",
       "properties": {
         "address": {
           "description": "Address of the byte.",
@@ -5253,6 +5260,17 @@
           "maximum": 255,
           "minimum": 0,
           "type": "integer"
+        },
+        "publish": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeaderPublish"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Stock call that stores the header holding the byte to the power\ncontroller, where the power-off keeps the controller's copy as it is."
         }
       },
       "required": [
@@ -20031,6 +20049,29 @@
       ],
       "type": "object"
     },
+    "HeaderPublish": {
+      "additionalProperties": false,
+      "description": "A stock function that stores a wake header, called with the header's address.",
+      "properties": {
+        "function": {
+          "description": "Address of the function.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "header": {
+          "description": "Address of the header, the function's argument.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "function",
+        "header"
+      ],
+      "type": "object"
+    },
     "HeapAllocation": {
       "additionalProperties": false,
       "description": "The stock allocator/release pair and its configuration-owned bootstrap\nscratch. The bootstrap is borrowed only while allocating or releasing.",
@@ -25018,7 +25059,7 @@
     "PixelFormat": {
       "description": "Implemented scanout encodings.",
       "enum": [
-        "bgra8888"
+        "abgr8888"
       ],
       "type": "string"
     },
@@ -28631,6 +28672,17 @@
             }
           ],
           "description": "Declared rtc."
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetPowerPeerRules"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared stock write-back rules."
         }
       },
       "required": [
@@ -28639,6 +28691,38 @@
         "disable_writes",
         "inputs",
         "retained_registers"
+      ],
+      "type": "object"
+    },
+    "ResetPowerPeerRules": {
+      "additionalProperties": false,
+      "description": "Declared stock write-backs a checksum power peer accepts. None of them\nchanges another register or supplies a power effect.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "echo_input_writes": {
+          "description": "Fixed inputs that accept a write of exactly their declared value.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "stored_registers": {
+          "description": "Plain words outside the retained commit: a write stores, a read returns it.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "basis"
       ],
       "type": "object"
     },
@@ -28786,6 +28870,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "initial_staged_word": {
+          "description": "Initial value of each staging register; defaults to zero.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "read_high": {
           "description": "Declared read high.",

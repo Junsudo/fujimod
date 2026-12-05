@@ -4039,6 +4039,13 @@
           },
           "type": "array"
         },
+        "frame_end_stop_blocks": {
+          "description": "MOVDC blocks that finish the frame in progress when the start bit is cleared (cause bit\n0 at its end, no next frame) instead of dropping it: the stop the firmware's frame count\nwaits for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "idle_status_blocks": {
           "description": "Imaging input blocks whose word 15 reports idle while their run bit is\nclear: an inferred stand-in the recording task waits for.",
           "items": {
@@ -15768,6 +15775,17 @@
             }
           ],
           "description": "Declared rtc."
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetPowerPeerRules"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared stock write-back rules."
         }
       },
       "required": [
@@ -15776,6 +15794,38 @@
         "disable_writes",
         "inputs",
         "retained_registers"
+      ],
+      "type": "object"
+    },
+    "ResetPowerPeerRules": {
+      "additionalProperties": false,
+      "description": "Declared stock write-backs a checksum power peer accepts. None of them\nchanges another register or supplies a power effect.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "echo_input_writes": {
+          "description": "Fixed inputs that accept a write of exactly their declared value.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "stored_registers": {
+          "description": "Plain words outside the retained commit: a write stores, a read returns it.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "basis"
       ],
       "type": "object"
     },
@@ -15923,6 +15973,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "initial_staged_word": {
+          "description": "Initial value of each staging register; defaults to zero.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "read_high": {
           "description": "Declared read high.",
