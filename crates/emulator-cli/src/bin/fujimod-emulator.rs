@@ -47,9 +47,10 @@ Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction
 --load-snapshot FILE, --save-snapshot FILE, --save-nor FILE (XP4), --save-card FILE, --quantum N,\n\
 --mod MANIFEST...,\n\
 --patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic, and for XP5\n\
---manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...], --dump ADDR:LEN[;...],\n\
---hash ADDR:LEN[;...], --ram-overlay FILE... (a mod build's ram-overlay.json, written at the\n\
-run's first boundary, after a loaded snapshot).\n\
+--manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...] (physical),\n\
+--watch-reads ADDR:LEN[,...] (processor; one processor runs at a time),\n\
+--dump ADDR:LEN[;...], --hash ADDR:LEN[;...], --ram-overlay FILE... (a mod build's\n\
+ram-overlay.json, written at the run's first boundary, after a loaded snapshot).\n\
 --gui opens the desktop window connected to the session.\n\
 boot prints a JSON report; it exits 0 at REC (EXR II, XP5) or at the end of the run, 2 at a stopped\n\
 frontier.\n\n\
@@ -148,6 +149,7 @@ struct RunFlags {
     manifest: Option<String>,
     watch_pcs: Option<String>,
     watch_writes: Option<String>,
+    watch_reads: Option<String>,
     dump: Option<String>,
     hash: Option<String>,
     cpu_backend: Option<String>,
@@ -174,7 +176,7 @@ enum Command {
 }
 
 /// Flags that take a value; `--gui` and `--discovery` are switches.
-const VALUED: [&str; 28] = [
+const VALUED: [&str; 29] = [
     "--camera",
     "--actions",
     "--picture",
@@ -200,6 +202,7 @@ const VALUED: [&str; 28] = [
     "--manifest",
     "--watch-pcs",
     "--watch-writes",
+    "--watch-reads",
     "--dump",
     "--hash",
     "--cpu-backend",
@@ -343,6 +346,7 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     run.manifest = take("--manifest");
     run.watch_pcs = take("--watch-pcs");
     run.watch_writes = take("--watch-writes");
+    run.watch_reads = take("--watch-reads");
     run.dump = take("--dump");
     run.hash = take("--hash");
     run.cpu_backend = take("--cpu-backend");
@@ -832,6 +836,7 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             ("manifest", run.manifest.is_some()),
             ("watch_pcs", run.watch_pcs.is_some()),
             ("watch_writes", run.watch_writes.is_some()),
+            ("watch_reads", run.watch_reads.is_some()),
             ("dump", run.dump.is_some()),
             ("hash", run.hash.is_some()),
             ("save_nor", run.save_nor.is_some()),
@@ -1065,6 +1070,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
         manifest: boot_options.path(&run_options.manifest),
         watch_pcs: run_options.watch_pcs.clone(),
         watch_writes: run_options.watch_writes.clone(),
+        watch_reads: run_options.watch_reads.clone(),
         pc_trace,
         screenshot: boot_options.path(&run_options.screenshot),
         dump: run_options.dump.clone(),
@@ -1133,6 +1139,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             ("manifest", run.manifest.is_some()),
             ("watch_pcs", run.watch_pcs.is_some()),
             ("watch_writes", run.watch_writes.is_some()),
+            ("watch_reads", run.watch_reads.is_some()),
             ("dump", run.dump.is_some()),
             ("hash", run.hash.is_some()),
             ("ram_overlay", !run.ram_overlays.is_empty()),
