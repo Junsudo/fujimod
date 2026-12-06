@@ -27,11 +27,15 @@
     {
       "output": "fault",
       "line": 143
+    },
+    {
+      "output": "notify",
+      "line": 139
     }
   ],
   "device": {
     "model": "interprocessor_mailbox",
-    "basis": "inter-processor mailbox, indices are model parameters Located in catalog/firmware/x100vi/1.31/xp5-boot/manifest.d/60-mcore.toml."
+    "basis": "inter-processor mailbox, indices are model parameters"
   },
   "evidence": [
     {

@@ -1,6 +1,26 @@
 //! XP5 display DMA geometry. Emulator encoding is explicit and never inferred on hardware.
 pub mod emulator_codec;
-use fujimod_framebuffer::raster::{PixelOrder, Plane};
+pub mod run_length;
+use fujimod_framebuffer::raster::{Alpha, PixelOrder, Plane};
+use serde::Deserialize;
+
+/// Pixel interpretation of a linear publication from the emulator converter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvertedOsd {
+    #[default]
+    Bgra8888Straight,
+    Abgr8888Premultiplied,
+}
+impl ConvertedOsd {
+    fn pixel_format(self) -> (PixelOrder, Alpha) {
+        match self {
+            Self::Bgra8888Straight => (PixelOrder::Bgra, Alpha::Straight),
+            Self::Abgr8888Premultiplied => (PixelOrder::Abgr, Alpha::Premultiplied),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Encoding {
     Unresolved,
@@ -54,32 +74,42 @@ impl PictureWords {
             phase: r(0x2c),
         }
     }
-    /// Only 8-bit packed 4:2:2 (control 0, pitch = 2 * width from
-    /// 0x14312a0) is scanned out. Split-plane and 10-bit layouts stay
-    /// refused until their sample order is decoded.
-    fn unsupported(&self) -> Option<&'static str> {
+    /// The sample layout the descriptor programs. Control 0 is 8-bit packed 4:2:2 (pitch = 2 *
+    /// width), one plane. Control 1 is 8-bit two-plane 4:2:0: a luma plane and an interleaved
+    /// Cb/Cr plane of the same byte stride at the second address (the HDMI scanout of the X-H2S
+    /// UHD Movie preview programs it; the Cb-before-Cr order is assumed). The 10-bit packing
+    /// stays refused until its sample order is decoded.
+    fn pixel_order(&self) -> Result<PixelOrder, &'static str> {
         if self.address_high & !7 != 0 || self.chroma_high & !7 != 0 {
-            return Some("address-high control bits");
+            return Err("address-high control bits");
         }
         if self.stride_word & !0xfffff != 0 {
-            return Some("stride control bits");
+            return Err("stride control bits");
         }
         if self.control & PICTURE_PACKED_10BIT != 0 {
-            return Some("10-bit three-per-word packing (split luma/chroma planes)");
+            return Err("10-bit three-per-word packing (split luma/chroma planes)");
+        }
+        if self.control == 1 {
+            if self.chroma == 0 || self.chroma == self.address || self.stride & 1 != 0 {
+                return Err("NV12 requires a separate chroma plane and an even stride");
+            }
+            return Ok(PixelOrder::Nv12 {
+                chroma_address: self.chroma,
+            });
         }
         if self.control & 3 != 0 {
-            return Some("descriptor format other than packed 4:2:2");
+            return Err("descriptor format other than packed 4:2:2");
         }
         if self.control != 0 {
-            return Some("undecoded control bits");
+            return Err("undecoded control bits");
         }
         // Packed 4:2:2 reads one plane. Playback (playcont 0x56e5d20 ->
         // 0x56e5d84) programs the packed buffer as both planes; live view
         // programs zero. Any other second plane is not a packed layer.
         if self.chroma != 0 && self.chroma != self.address {
-            return Some("second plane differs from the packed 4:2:2 plane");
+            return Err("second plane differs from the packed 4:2:2 plane");
         }
-        None
+        Ok(PixelOrder::YyCbCr)
     }
 }
 impl std::fmt::Display for PictureWords {
@@ -103,6 +133,7 @@ pub struct Decoder<'a> {
     pub bank: usize,
     pub regs: &'a [u32],
     pub formats: [Encoding; 4],
+    pub converted_osd: ConvertedOsd,
 }
 impl Decoder<'_> {
     fn r(&self, o: u64) -> u32 {
@@ -126,7 +157,7 @@ impl Decoder<'_> {
         let mut messages = Vec::new();
         // The output publishes four picture groups from the three source
         // descriptors (some output modes split a source into two groups).
-        // Consume packed422 payload only through the programmed DMA address.
+        // Read picture payload only through the programmed DMA addresses.
         for (n, a) in if self.bank == 0 {
             [0x370, 0x3c0, 0x410, 0x460]
         } else {
@@ -139,13 +170,13 @@ impl Decoder<'_> {
                 continue;
             }
             let words = PictureWords::read(|o| self.r(a + o));
-            if let Some(reason) = words.unsupported() {
-                return Err(format!(
+            let order = words.pixel_order().map_err(|reason| {
+                format!(
                     "unsupported picture address/packing/fractional phase: bank{} group{n} \
                      (registers {:#x}+{a:#x}): {reason}; {words}",
                     self.bank, BASES[self.bank],
-                ));
-            }
+                )
+            })?;
             for (offset, mask) in [
                 (0x18, 0x3fff),
                 (0x1c, 0x1fff),
@@ -179,15 +210,24 @@ impl Decoder<'_> {
             // source origin. Its fraction is dropped by nearest sampling.
             let (crop_x, crop_y) = xy(self.r(a + 0x28), 0x7fff);
             let (phase_x, phase_y) = xy(self.r(a + 0x2c), 0x7fff);
-            if qx == 0 || qy == 0 || (crop_x | crop_y) & 1 != 0 {
+            if (crop_x | crop_y) & 1 != 0 {
                 return Err(format!(
-                    "picture sampling/crop origin invalid: bank{} group{n} ratio={:#x} crop={:#x}",
+                    "picture crop origin is not pixel-aligned: bank{} group{n} crop={:#x}",
                     self.bank,
-                    self.r(a + 0x24),
                     self.r(a + 0x28),
                 ));
             }
             let (sx, sy) = (crop_x / 2 + phase_x / 4096, crop_y / 2 + phase_y / 4096);
+            if matches!(order, PixelOrder::Nv12 { .. })
+                && ((phase_x | phase_y) != 0 || (source_width | source_height | sx | sy) & 1 != 0)
+            {
+                return Err(format!(
+                    "NV12 geometry or phase is unsupported: bank{} group{n}; {words}",
+                    self.bank
+                ));
+            }
+            // A zero step holds the source coordinate on that axis. An
+            // enabled layer can scan with this step before it is reprogrammed.
             let sw = ((ww - 1) * qx / 4096) + 1;
             let sh = ((wh - 1) * qy / 4096) + 1;
             if sx + sw > source_width || sy + sh > source_height {
@@ -209,7 +249,9 @@ impl Decoder<'_> {
                 work_y: wy,
                 work_width: ww,
                 work_height: wh,
-                order: PixelOrder::YyCbCr,
+                order,
+                alpha: Alpha::Straight,
+                plane_alpha: 255,
             });
         }
         for n in 0..2 {
@@ -267,6 +309,7 @@ impl Decoder<'_> {
             }
             let address = ((self.r(a) & 7) as u64) << 32 | self.r(a + 4) as u64;
             let mut sampling = None;
+            let mut alpha = Alpha::Straight;
             let (order, stride) = if let Some(order) = raw_order {
                 (order, self.r(a + 0x14) & 0xfffff)
             } else {
@@ -284,6 +327,37 @@ impl Decoder<'_> {
                 }
                 if ctrl & 1 == 0 {
                     return Err("OSD private plane requires converter control bit0".into());
+                }
+                if header[..8] != emulator_codec::MAGIC[..] {
+                    // The camera's own transport: run-length lines in slots of the source
+                    // width's linear size, lengths in the second plane (run_length.rs).
+                    let (source_width, source_height) = (sx, sy);
+                    let (qx, qy) = (sw, sh);
+                    if qx == 0 || qy == 0 || source_width == 0 || source_height == 0 {
+                        return Err("OSD source dimensions/sampling ratios invalid".into());
+                    }
+                    let sw = ((ww - 1) * qx / 4096) + 1;
+                    let sh = ((wh - 1) * qy / 4096) + 1;
+                    if sw > source_width || sh > source_height {
+                        return Err("OSD source rectangle exceeds converted pixmap".into());
+                    }
+                    planes.push(Plane {
+                        address,
+                        stride: run_length::slot(source_width) as u32,
+                        source_x: 0,
+                        source_y: 0,
+                        source_width: sw,
+                        source_height: sh,
+                        sampling: Some([qx, qy]),
+                        work_x: wx,
+                        work_y: wy,
+                        work_width: ww,
+                        work_height: wh,
+                        order: PixelOrder::RunLength,
+                        alpha: Alpha::Straight,
+                        plane_alpha: 255,
+                    });
+                    continue;
                 }
                 let publication = emulator_codec::decode(&header)?;
                 if publication.primary != address {
@@ -310,7 +384,11 @@ impl Decoder<'_> {
                 if sx + sw > h.width || sy + sh > h.height {
                     return Err("OSD source rectangle exceeds converted pixmap".into());
                 }
-                (PixelOrder::Bgra, h.stride)
+                {
+                    let (order, converted_alpha) = self.converted_osd.pixel_format();
+                    alpha = converted_alpha;
+                    (order, h.stride)
+                }
             };
             planes.push(Plane {
                 address,
@@ -325,6 +403,8 @@ impl Decoder<'_> {
                 work_width: ww,
                 work_height: wh,
                 order,
+                alpha,
+                plane_alpha: 255,
             });
         }
         Ok((planes, messages))
@@ -335,6 +415,58 @@ impl Decoder<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn private_transport_uses_the_configured_osd_format() {
+        const PRIMARY: u64 = 0x1000;
+        const SECONDARY: u64 = 0x2000;
+        let pixels = [128, 10, 20, 30];
+        let header = emulator_codec::encode(PRIMARY, 1, 1, &pixels).unwrap();
+        let mut regs = vec![0; REGISTER_BYTES / 4];
+        regs[8 / 4] = 1 << 20;
+        let osd = 0x58 / 4;
+        regs[osd + 1] = PRIMARY as u32;
+        regs[osd + 3] = SECONDARY as u32;
+        regs[osd + 4] = 1;
+        regs[osd + 6] = 1 | 1 << 16;
+        regs[osd + 8] = 1 | 1 << 16;
+        regs[osd + 9] = 4096 | 4096 << 16;
+        let read = |address, size| match (address, size) {
+            (PRIMARY, 4) => Ok(pixels.to_vec()),
+            (SECONDARY, emulator_codec::HEADER_BYTES) => Ok(header.to_vec()),
+            _ => panic!("unexpected read {address:#x} + {size}"),
+        };
+
+        for (converted_osd, order, alpha, expected) in [
+            (
+                ConvertedOsd::default(),
+                PixelOrder::Bgra,
+                Alpha::Straight,
+                [20, 19, 33, 255],
+            ),
+            (
+                ConvertedOsd::Abgr8888Premultiplied,
+                PixelOrder::Abgr,
+                Alpha::Premultiplied,
+                [39, 29, 19, 255],
+            ),
+        ] {
+            let decoder = Decoder {
+                bank: 1,
+                regs: &regs,
+                formats: [Encoding::EmulatorConverted; 4],
+                converted_osd,
+            };
+            let (planes, messages) = decoder.planes(read).unwrap();
+            assert!(messages.is_empty());
+            assert_eq!(planes.len(), 1);
+            let plane = planes[0];
+            assert_eq!((plane.order, plane.alpha), (order, alpha));
+            let mut output = [20, 20, 20, 255];
+            fujimod_framebuffer::raster::composite(read, plane, 1, 1, &mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
     fn physical_decoder_never_accepts_the_emulator_header() {
         let mut regs = vec![0; REGISTER_BYTES / 4];
         regs[2] = 1 << 20;
@@ -342,6 +474,7 @@ mod tests {
             bank: 0,
             regs: &regs,
             formats: [Encoding::Unresolved; 4],
+            converted_osd: ConvertedOsd::default(),
         };
         let error = d
             .planes(|_, _| panic!("Unresolved encoding must fail before any memory read"))
@@ -406,10 +539,73 @@ mod tests {
             bank,
             regs,
             formats: [Encoding::Unresolved; 4],
+            converted_osd: ConvertedOsd::default(),
         }
         .planes(|_, _| panic!("picture groups need no header read"))
         .map(|(planes, _)| planes)
     }
+    #[test]
+    fn two_plane_control_reads_a_shared_chroma_row() {
+        let mut group = playback_preview();
+        group.address = 0x1000;
+        group.chroma = 0x2000;
+        group.control = 1;
+        group.stride = 4;
+        group.source = (4, 2);
+        group.work = (0, 0, 4, 2);
+        group.ratio = (0x1000, 0x1000);
+        let decode = |bank, regs: &[u32]| {
+            Decoder {
+                bank,
+                regs,
+                formats: [Encoding::Unresolved; 4],
+                converted_osd: ConvertedOsd::default(),
+            }
+            .planes(|_, _| unreachable!())
+            .map(|(planes, _)| planes[0])
+        };
+
+        // The layout is the descriptor's: the same group decodes alike on either bank.
+        let regs = regs_with(0, 2, &group);
+        let plane = decode(0, &regs).unwrap();
+        assert_eq!(decode(0, &regs_with(0, 3, &group)).unwrap(), plane);
+        assert_eq!(
+            decode(1, &regs_with(1, 2, &group)).unwrap().order,
+            plane.order
+        );
+        // Two planes need a separate chroma plane.
+        group.chroma = group.address;
+        assert!(decode(0, &regs_with(0, 2, &group)).is_err());
+        group.chroma = 0x2000;
+
+        let y = [16, 235, 81, 145, 235, 16, 81, 145];
+        let uv = [128, 128, 90, 240];
+        let mut rgba = [0; 4 * 2 * 4];
+        fujimod_framebuffer::raster::composite(
+            |address, len| {
+                assert_eq!(len, 4);
+                Ok(match address {
+                    0x1000 => y[..4].to_vec(),
+                    0x1004 => y[4..].to_vec(),
+                    0x2000 => uv.to_vec(),
+                    _ => panic!("unexpected plane or row address {address:#x}"),
+                })
+            },
+            plane,
+            4,
+            2,
+            &mut rgba,
+        )
+        .unwrap();
+        assert_eq!(&rgba[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(&rgba[16..24], &[255, 255, 255, 255, 0, 0, 0, 255]);
+        assert!(rgba[8] > rgba[9] && rgba[8] > rgba[10]);
+        assert_eq!(&rgba[8..16], &rgba[24..32]);
+
+        group.control |= PICTURE_PACKED_10BIT;
+        assert!(decode(0, &regs_with(0, 2, &group)).is_err());
+    }
+
     #[test]
     fn playback_preview_scales_to_the_panel() {
         let regs = regs_with(0, 1, &playback_preview());
@@ -450,6 +646,31 @@ mod tests {
         assert!(error.contains("+0x2c=0x8000"), "{error}");
     }
     #[test]
+    fn picture_group_with_zero_step_repeats_one_source_sample() {
+        let mut group = playback_preview();
+        group.source = (2, 2);
+        group.work = (0, 0, 2, 2);
+        group.ratio = (0, 0);
+        group.stride = 4;
+        let plane = decode(1, &regs_with(1, 1, &group)).unwrap()[0];
+        assert_eq!((plane.source_width, plane.source_height), (1, 1));
+        let mut rgba = [0; 16];
+        fujimod_framebuffer::raster::composite(
+            |address, length| {
+                assert_eq!((address, length), (group.address, 4));
+                Ok(vec![16, 235, 128, 128])
+            },
+            plane,
+            2,
+            2,
+            &mut rgba,
+        )
+        .unwrap();
+        for pixel in rgba.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [0, 0, 0, 255]);
+        }
+    }
+    #[test]
     fn refusals_name_the_group_and_its_words() {
         // 10-bit split layout (playcont 0x56e5d28): chroma after the luma.
         let mut g = playback_preview();
@@ -470,7 +691,8 @@ mod tests {
             assert!(error.contains(part), "{part}: {error}");
         }
         for (control, chroma, reason) in [
-            (1, 0, "descriptor format"),
+            (1, 0, "separate chroma plane"),
+            (2, 0, "descriptor format"),
             (1 << 16, 0, "undecoded control bits"),
             (0, 0x1000_0000, "second plane differs"),
         ] {

@@ -20,7 +20,7 @@ mod run;
 mod storage;
 use device::{Adapters, Failures, Object};
 use fujimod_emulator::board::{
-    Board as ExecutionBoard,
+    Board as ExecutionBoard, InterruptMap,
     bus::{Bus, Mode},
     factory,
 };
@@ -45,10 +45,35 @@ fn json<T: serde::de::DeserializeOwned>(value: &str) -> PyResult<T> {
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     Graph(fujimod_emulator_session::Session),
-    /// A camera the builder opened, with the request needed to power it on again.
-    Camera(Box<fujimod_emulator_camera::Opened>),
+    /// A camera one of the camera layers opened, with the request needed to
+    /// power it on again.
+    Camera(Box<camera::CameraBoard>),
     Xp5(Box<xp5::Opened>),
-    Xp4(Box<dyn xp4_backend::Xp4Backend>),
+    Xp4(Box<xp4_backend::Opened>),
+}
+
+/// Optional interrupt controller admission for a device-free board.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum InterruptAdmission {
+    GicV3 {
+        distributor: u64,
+        redistributor: u64,
+        stride: u64,
+        cores: usize,
+        lines: usize,
+        /// The implemented Security states; one unless declared as two.
+        #[serde(default)]
+        security_states: fujimod_emulator_devices::gic::SecurityStates,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceFreeBoard {
+    kind: String,
+    #[serde(default)]
+    interrupts: Option<InterruptAdmission>,
 }
 
 /// Lend the session of a Python `Board` to another binding crate.
@@ -92,15 +117,35 @@ impl Board {
             last_continuation_stop: None,
         }
     }
-    /// The Python board that owns a camera the builder opened.
-    pub(super) fn from_camera(opened: fujimod_emulator_camera::Opened) -> Self {
+    /// The Python board that owns a camera the emulator layer opened.
+    pub(super) fn from_emulator(opened: fujimod_emulator_camera::Opened) -> Self {
         let read_limit = opened.camera.read_limit;
         Self {
             driver: None,
             memory_watch: None,
             function_watch: None,
             instruction_points: BTreeMap::new(),
-            backend: Some(Backend::Camera(Box::new(opened))),
+            backend: Some(Backend::Camera(Box::new(camera::CameraBoard::Emulator(
+                Box::new(opened),
+            )))),
+            objects: BTreeMap::new(),
+            failures: Failures::default(),
+            read_limit,
+            last_continuation_stop: None,
+        }
+    }
+
+    /// The Python board that owns a camera the FujiMod layer opened.
+    pub(super) fn from_fujimod(opened: fujimod_camera::Opened) -> Self {
+        let read_limit = opened.camera.camera.read_limit;
+        Self {
+            driver: None,
+            memory_watch: None,
+            function_watch: None,
+            instruction_points: BTreeMap::new(),
+            backend: Some(Backend::Camera(Box::new(camera::CameraBoard::FujiMod(
+                Box::new(opened),
+            )))),
             objects: BTreeMap::new(),
             failures: Failures::default(),
             read_limit,
@@ -202,9 +247,7 @@ impl Board {
             Some(Backend::Graph(session)) => Ok(session),
             Some(Backend::Camera(opened)) => Ok(opened.session()),
             Some(Backend::Xp5(opened)) => Ok(&opened.session),
-            Some(Backend::Xp4(_)) => Err(PyRuntimeError::new_err(
-                "Selected XP4 system does not support this graph operation",
-            )),
+            Some(Backend::Xp4(opened)) => Ok(&opened.session),
             None => Err(PyRuntimeError::new_err("runtime is closed")),
         }
     }
@@ -213,9 +256,7 @@ impl Board {
             Some(Backend::Graph(session)) => Ok(session),
             Some(Backend::Camera(opened)) => Ok(opened.session_mut()),
             Some(Backend::Xp5(opened)) => Ok(&mut opened.session),
-            Some(Backend::Xp4(_)) => Err(PyRuntimeError::new_err(
-                "Selected XP4 system does not support this graph operation",
-            )),
+            Some(Backend::Xp4(opened)) => Ok(&mut opened.session),
             None => Err(PyRuntimeError::new_err("runtime is closed")),
         }
     }
@@ -225,9 +266,9 @@ impl Board {
     fn board_mut(&mut self) -> PyResult<&mut ExecutionBoard> {
         Ok(&mut self.session_mut()?.board)
     }
-    fn xp4_session(&self) -> PyResult<&dyn xp4_backend::Xp4Backend> {
-        match self.backend.as_ref() {
-            Some(Backend::Xp4(session)) => Ok(session.as_ref()),
+    pub(crate) fn xp4_opened(&mut self) -> PyResult<&mut xp4_backend::Opened> {
+        match self.backend.as_mut() {
+            Some(Backend::Xp4(opened)) => Ok(opened),
             Some(Backend::Graph(_) | Backend::Camera(_) | Backend::Xp5(_)) => {
                 Err(PyRuntimeError::new_err(
                     "Selected graph system does not support this XP4 operation",
@@ -263,6 +304,48 @@ impl Drop for Board {
 }
 #[pymethods]
 impl Board {
+    /// Show `picture` on the camera from its next frame, statistics sample or
+    /// encode on: `bars`, `video:…` or `fifo:…`, `none` for the flat stand-in,
+    /// or the path of an uncompressed 24- or 32-bit BMP (the `picture` forms
+    /// of the camera description). `bmp` gives the BMP's bytes instead.
+    #[pyo3(signature = (picture=None, bmp=None))]
+    fn set_scene_picture(&mut self, picture: Option<&str>, bmp: Option<Vec<u8>>) -> PyResult<()> {
+        use fujimod_emulator_session::ScenePicture;
+        let picture = match (picture, bmp) {
+            (Some(spec), None) => ScenePicture::parse(spec),
+            (None, Some(bytes)) => ScenePicture::BmpBytes(bytes),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "give a picture or the bytes of a BMP, not both",
+                ));
+            }
+        };
+        self.session_mut()?
+            .set_scene_picture(&picture)
+            .map_err(PyValueError::new_err)
+    }
+    /// Make the picture `stops` brighter than the sensor model's reference (0:
+    /// the reference) from the next frame on. Refused unless finite and within
+    /// ±30 stops.
+    fn set_scene_ev(&mut self, stops: f64) -> PyResult<()> {
+        self.session_mut()?
+            .set_scene_stops(stops)
+            .map_err(PyValueError::new_err)
+    }
+    /// Put the picture in focus at `focus` from the next frame on: `N` lens
+    /// units or `N%` of the lens travel; `None` or `none`, in focus at every
+    /// lens position.
+    #[pyo3(signature = (focus=None))]
+    fn set_scene_focus(&mut self, focus: Option<&str>) -> PyResult<()> {
+        let focus = match focus.map(str::trim) {
+            None | Some("none") => None,
+            Some(text) => Some(
+                fujimod_emulator_session::SceneFocus::parse(text).map_err(PyValueError::new_err)?,
+            ),
+        };
+        self.session_mut()?.set_scene_focus(focus);
+        Ok(())
+    }
     fn set_execution_policy(&mut self, policy: &str) -> PyResult<()> {
         let policy = fujimod_emulator_cpu::ExecutionPolicy::parse(policy).map_err(error)?;
         if self.driver.is_some() && policy != fujimod_emulator_cpu::ExecutionPolicy::Exact {
@@ -290,22 +373,22 @@ impl Board {
             .into_iter()
             .map(|(host, medium)| (host, medium.0.clone()))
             .collect();
-        let session = xp4_backend::open(definition, storage_image, card_files, card_media)?;
+        let opened = xp4_backend::open(definition, storage_image, card_files, card_media)?;
         Ok(Self {
             driver: None,
             memory_watch: None,
             function_watch: None,
             instruction_points: BTreeMap::new(),
-            read_limit: session.ram_bytes(),
-            backend: Some(Backend::Xp4(session)),
+            read_limit: opened.read_limit,
+            backend: Some(Backend::Xp4(Box::new(opened))),
             objects: BTreeMap::new(),
             failures: Failures::default(),
             last_continuation_stop: None,
         })
     }
     #[getter]
-    fn xp4(slf: PyRef<'_, Self>) -> PyResult<xp4::Xp4> {
-        slf.xp4_session()?;
+    fn xp4(mut slf: PyRefMut<'_, Self>) -> PyResult<xp4::Xp4> {
+        slf.xp4_opened()?;
         Ok(xp4::Xp4 { owner: slf.into() })
     }
     #[pyo3(signature=(entries, quota=4, edge_limit=1<<20, state_limit=1<<16,
@@ -333,9 +416,7 @@ impl Board {
             state_limit,
         )
         .map_err(error)?;
-        let maps =
-            serde_json::from_value(self.session()?.definition["execution"]["mappings"].clone())
-                .map_err(|e| error(e.to_string()))?;
+        let maps = self.board()?.mappings().to_vec();
         self.function_watch_end()?;
         self.function_watch = Some(
             self.board()?
@@ -401,9 +482,7 @@ impl Board {
         if self.memory_watch.is_some() {
             return Err(error("Another memory watch is active".into()));
         }
-        let maps =
-            serde_json::from_value(self.session()?.definition["execution"]["mappings"].clone())
-                .map_err(|e| error(e.to_string()))?;
+        let maps = self.board()?.mappings().to_vec();
         self.memory_watch = Some(
             self.board()?
                 .memory_watch_begin_with_samples(
@@ -430,6 +509,23 @@ impl Board {
                 return Err(error(message));
             }
         }
+        Ok(())
+    }
+    /// Observe bounded CPU writes, without reads, including on AArch64
+    /// cores. `memory_watch_state` and `memory_watch_end` read and end it.
+    #[pyo3(signature=(ranges,limit=1_000_000))]
+    fn memory_write_watch_begin(&mut self, ranges: Vec<(u64, u64)>, limit: usize) -> PyResult<()> {
+        if self.memory_watch.is_some() {
+            return Err(error("Another memory watch is active".into()));
+        }
+        let maps =
+            serde_json::from_value(self.session()?.definition["execution"]["mappings"].clone())
+                .map_err(|e| error(e.to_string()))?;
+        self.memory_watch = Some(
+            self.board()?
+                .memory_write_watch_begin(ranges, limit, maps)
+                .map_err(error)?,
+        );
         Ok(())
     }
     fn memory_watch_enabled(&self) -> bool {
@@ -563,7 +659,8 @@ impl Board {
         continue_refusals: bool,
         engine: &str,
     ) -> PyResult<Self> {
-        let engine: RunEngine = engine.parse()
+        let engine: RunEngine = engine
+            .parse()
             .map_err(|e| PyValueError::new_err(format!("invalid engine: {e}")))?;
         let mode = match execution_mode {
             "strict" => Mode::Strict,
@@ -622,9 +719,7 @@ impl Board {
             .and_then(serde_json::Value::as_str)
             == Some("xpp")
         {
-            if !models.is_empty()
-                || json::<serde_json::Value>(scene)? != serde_json::json!({})
-            {
+            if !models.is_empty() || json::<serde_json::Value>(scene)? != serde_json::json!({}) {
                 return Err(PyValueError::new_err(
                     "X-Processor Pro requires its native devices and explicit assets",
                 ));
@@ -645,7 +740,9 @@ impl Board {
             .and_then(serde_json::Value::as_str)
             == Some("none")
         {
-            if json::<serde_json::Value>(devices)? != serde_json::json!({"kind":"none"})
+            let device_free: DeviceFreeBoard = serde_json::from_str(devices)
+                .map_err(|e| PyValueError::new_err(format!("device-free board schema: {e}")))?;
+            if device_free.kind != "none"
                 || !models.is_empty()
                 || json::<serde_json::Value>(scene)? != serde_json::json!({})
                 || !graph.peripherals.is_empty()
@@ -657,8 +754,33 @@ impl Board {
                     "Device-free boards require strict RAM-only execution",
                 ));
             }
+            let interrupts = match device_free.interrupts {
+                None => None,
+                Some(InterruptAdmission::GicV3 {
+                    distributor,
+                    redistributor,
+                    stride,
+                    cores,
+                    lines,
+                    security_states,
+                }) => Some(
+                    InterruptMap::gic_v3(
+                        distributor,
+                        redistributor,
+                        stride,
+                        cores,
+                        lines,
+                        security_states,
+                    )
+                    .map_err(error)?,
+                ),
+            };
             let board = graph
-                .build(factory::Options::new(engine), Bus::new(Mode::Strict), None)
+                .build(
+                    factory::Options::new(engine),
+                    Bus::new(Mode::Strict),
+                    interrupts,
+                )
                 .map_err(error)?;
             return Ok(Self {
                 driver: None,
@@ -666,7 +788,7 @@ impl Board {
                 function_watch: None,
                 instruction_points: BTreeMap::new(),
                 backend: Some(Backend::Graph(fujimod_emulator_session::Session {
-                    definition: serde_json::json!({"execution":json::<serde_json::Value>(execution)?,"devices":{"kind":"none"}}),
+                    definition: serde_json::json!({"execution":json::<serde_json::Value>(execution)?,"devices":json::<serde_json::Value>(devices)?}),
                     board,
                     controls: None,
                     contact_driver: None,
@@ -732,7 +854,8 @@ impl Board {
                 "Python devices supplied for nodes that do not select an adapter",
             ));
         }
-        let mut bus = Bus::from_graph(mode, built.graph).map_err(error)?;
+        let bus = Bus::from_graph(mode, built.graph).map_err(error)?;
+        let mut bus = bus.shared;
         bus.continue_refusals(continue_refusals).map_err(error)?;
         let mut board = graph
             .build(factory::Options::new(engine), bus, None)
@@ -770,9 +893,6 @@ impl Board {
         })
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return session.__traverse__(visit);
-        }
         // The board's adapter and this table share one Arc, hence exactly one
         // owning Python reference to each model/context is visited here.
         for object in self.objects.values() {
@@ -787,9 +907,6 @@ impl Board {
             && let Ok(session) = self.session()
         {
             let _ = session.board.harness_end(&mut driver);
-        }
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            session.__clear__();
         }
         self.backend.take();
         self.objects.clear();
@@ -902,6 +1019,11 @@ impl Board {
     }
     fn raise_irq(&mut self, core: usize, line: u32) -> PyResult<()> {
         self.board_mut()?.raise_irq(core, line).map_err(error)
+    }
+    /// Apply an explicit external reset input to a processor core; releasing
+    /// it starts the core from its declared reset state.
+    fn reset_core(&mut self, core: usize, asserted: bool) -> PyResult<()> {
+        self.board_mut()?.reset_core(core, asserted).map_err(error)
     }
     fn rprofile_identity(&self, core: usize, value: Option<u32>) -> PyResult<u32> {
         self.board()?
@@ -1116,6 +1238,12 @@ impl Board {
             .serial_status_input(node, route, register, value)
             .map_err(error)
     }
+    /// Remove backup power from an EXR II MCU before either CPU executes.
+    fn exr2_backup_power_lost(&mut self, node: &str, route: usize) -> PyResult<()> {
+        self.session_mut()?
+            .serial_backup_power_lost(node, route)
+            .map_err(error)
+    }
     fn watch_pcs(&mut self, addresses: Vec<u64>) -> PyResult<()> {
         self.board_mut()?.watch_pcs(&addresses).map_err(error)
     }
@@ -1124,9 +1252,6 @@ impl Board {
     }
     #[getter]
     fn now(&self) -> PyResult<u64> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return Ok(session.now());
-        }
         Ok(self.board()?.now())
     }
     /// Opt in to ending a run when a device deadline passes and every released
@@ -1139,18 +1264,17 @@ impl Board {
     fn idle_stopped(&self) -> PyResult<bool> {
         Ok(self.board()?.idle_stopped())
     }
+    /// The earliest tick a device has scheduled work for.
+    #[getter]
+    fn next_device_deadline(&self) -> PyResult<Option<u64>> {
+        Ok(self.board()?.next_device_deadline())
+    }
     #[getter]
     fn quiescent(&self) -> PyResult<bool> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return Ok(session.quiescent());
-        }
         Ok(self.board()?.quiescent())
     }
     #[getter]
     fn instructions(&self) -> PyResult<Vec<u64>> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return Ok(session.instructions());
-        }
         Ok(self.board()?.instruction_counts())
     }
     fn run_until(&mut self, py: Python<'_>, tick: u64, quantum: usize) -> PyResult<()> {
@@ -1167,12 +1291,6 @@ impl Board {
         count: u64,
         quantum: usize,
     ) -> PyResult<()> {
-        {
-            let owner = slf.try_borrow()?;
-            if let Some(Backend::Xp4(session)) = &owner.backend {
-                return session.run_board(count, quantum);
-            }
-        }
         let mut owner = slf.try_borrow_mut()?;
         owner.run_graph(py, count, quantum, None, None)
     }
@@ -1247,22 +1365,6 @@ impl Board {
         device_watches: Option<Vec<String>>,
         contact_watch: bool,
     ) -> PyResult<bool> {
-        {
-            let owner = slf.try_borrow()?;
-            if let Some(Backend::Xp4(session)) = &owner.backend {
-                if pause_after.is_some()
-                    || pause_at_tick.is_some()
-                    || store_watches.is_some()
-                    || device_watches.is_some()
-                    || contact_watch
-                {
-                    return Err(PyValueError::new_err(
-                        "XP4 execution does not support pause boundaries",
-                    ));
-                }
-                return session.run_board(count, quantum).map(|_| false);
-            }
-        }
         let mut owner = slf.try_borrow_mut()?;
         owner.last_continuation_stop = None;
         owner.begin_continuation(store_watches, device_watches)?;
@@ -1306,30 +1408,24 @@ impl Board {
         let cleanup = self.board_mut()?.continuation_end().map_err(error);
         self.outcome(result).and(unwatched).and(cleanup)
     }
+    /// Run at most `count` instructions on `core` alone; the other cores hold.
+    fn run_core(&mut self, core: usize, count: u64, quantum: usize) -> PyResult<()> {
+        let result = self.board_mut()?.run_core(core, count, quantum);
+        self.outcome(result)
+    }
     fn reg_read(&self, core: usize, register: &str) -> PyResult<u64> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return session.read_register(core, json(register)?);
-        }
         self.board()?
             .read_register(core, json::<Register>(register)?)
             .map_err(error)
     }
     fn reg_write(&self, core: usize, register: &str, value: u64) -> PyResult<()> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return session.write_register(core, json(register)?, value);
-        }
         self.board()?
             .write_register(core, json::<Register>(register)?, value)
             .map_err(error)
     }
     fn coprocessor(&self, core: usize, selector: &str, value: Option<u64>) -> PyResult<u64> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return session.coprocessor(core, json(selector)?, value);
-        }
         self.board()?
-            .cpu(core)
-            .map_err(error)?
-            .coprocessor(json::<arm::Coprocessor>(selector)?, value)
+            .coprocessor(core, json::<arm::Coprocessor>(selector)?, value)
             .map_err(error)
     }
     /// Resolve a virtual address using the selected processor's current mappings.
@@ -1341,10 +1437,18 @@ impl Board {
             "fetch" => Access::Fetch,
             _ => return Err(PyValueError::new_err("invalid translation access")),
         };
-        self.board()?.cpu(core).map_err(error)?.translate(address, access).map_err(error)
+        self.board()?
+            .cpu(core)
+            .map_err(error)?
+            .translate(address, access)
+            .map_err(error)
     }
     fn read_virtual<'py>(
-        &self, py: Python<'py>, core: usize, address: u64, size: usize,
+        &self,
+        py: Python<'py>,
+        core: usize,
+        address: u64,
+        size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         self.check_read(size)?;
         let cpu = self.board()?.cpu(core).map_err(error)?;
@@ -1367,13 +1471,6 @@ impl Board {
         size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         self.check_read(size)?;
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            let address = u32::try_from(address)
-                .map_err(|_| PyValueError::new_err("ARMv7-A virtual address exceeds 32 bits"))?;
-            let result = session.read_virtual(py, core, address, size)?;
-            fujimod_perf::add_bytes(fujimod_perf::ByteCounter::GuestToPythonBytes, size as u64);
-            return Ok(result);
-        }
         let result = PyBytes::new_with(py, size, |out| {
             self.board()?.read_memory(core, address, out).map_err(error)
         })?;
@@ -1397,13 +1494,6 @@ impl Board {
         size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         self.check_read(size)?;
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            let address = usize::try_from(address)
-                .map_err(|_| PyValueError::new_err("Physical address exceeds host size"))?;
-            let result = session.read(py, address, size)?;
-            fujimod_perf::add_bytes(fujimod_perf::ByteCounter::GuestToPythonBytes, size as u64);
-            return Ok(result);
-        }
         let result = PyBytes::new_with(py, size, |out| {
             self.board()?.read_physical(address, out).map_err(error)
         })?;
@@ -1418,11 +1508,6 @@ impl Board {
         size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         self.check_read(size)?;
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            let address = usize::try_from(address)
-                .map_err(|_| PyValueError::new_err("Physical address exceeds host size"))?;
-            return session.read(py, address, size);
-        }
         PyBytes::new_with(py, size, |out| {
             self.board()?.inspect_physical(address, out).map_err(error)
         })
@@ -1447,16 +1532,6 @@ impl Board {
             .collect()
     }
     fn physical_write(&self, address: u64, bytes: &[u8]) -> PyResult<()> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            let address = usize::try_from(address)
-                .map_err(|_| PyValueError::new_err("Physical address exceeds host size"))?;
-            session.write(address, bytes)?;
-            fujimod_perf::add_bytes(
-                fujimod_perf::ByteCounter::PythonToGuestBytes,
-                bytes.len() as u64,
-            );
-            return Ok(());
-        }
         self.board()?
             .write_physical(address, bytes)
             .map_err(error)?;
@@ -1688,34 +1763,25 @@ impl Board {
         let id = self.session()?.node(name).map_err(error)?;
         self.board_mut()?.inputs_changed(id).map_err(error)
     }
-    fn observation(&self, py: Python<'_>) -> PyResult<String> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return py
-                .import("json")?
-                .call_method1("dumps", (session.state(py, false)?,))?
-                .extract();
-        }
+    fn observation(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.observation().map_err(error)?)
             .map_err(|e| error(e.to_string()))
     }
-    fn inspection_observation(&self, py: Python<'_>) -> PyResult<String> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return py
-                .import("json")?
-                .call_method1("dumps", (session.state(py, false)?,))?
-                .extract();
-        }
+    fn inspection_observation(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.inspection_observation().map_err(error)?)
             .map_err(|e| error(e.to_string()))
     }
-    fn failure(&self, py: Python<'_>) -> PyResult<String> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            let failure = session.failure();
-            return py
-                .import("json")?
-                .call_method1("dumps", (failure,))?
-                .extract();
-        }
+    /// The interrupt controller's saved state alone, or null without one.
+    fn gic_state(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.gic_state().map_err(error)?)
+            .map_err(|e| error(e.to_string()))
+    }
+    /// The interrupt each of `cores` cores' GIC CPU interface would signal now;
+    /// empty without a GIC.
+    fn gic_eligible(&self, cores: usize) -> PyResult<Vec<Option<usize>>> {
+        self.board()?.gic_eligible(cores).map_err(error)
+    }
+    fn failure(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.failure().map_err(error)?)
             .map_err(|e| error(e.to_string()))
     }
@@ -1731,8 +1797,18 @@ impl Board {
     fn display_frame_count(&self, output: usize) -> PyResult<u64> {
         self.board()?.display_frame_count(output).map_err(error)
     }
+    /// Guest accesses to unclocked peripheral windows, encoded as JSON.
+    fn clock_faults(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.clock_faults().map_err(error)?)
+            .map_err(|e| error(e.to_string()))
+    }
     fn device_states(&self, kind: &str) -> PyResult<String> {
         serde_json::to_string(&self.board()?.device_states(kind).map_err(error)?)
+            .map_err(|e| error(e.to_string()))
+    }
+    /// Device-published records as a JSON list of objects: `name` and fields.
+    fn device_records(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.device_records().map_err(error)?)
             .map_err(|e| error(e.to_string()))
     }
     fn device_state_values(&self, kind: &str) -> PyResult<String> {
@@ -1893,6 +1969,29 @@ impl Board {
             .with_device::<Dwc3, _>(id, |usb| usb.save().to_string())
             .map_err(error)
     }
+    /// Each scanning output's status as JSON: the `outputs` member of `state`,
+    /// without saving the rest of the board.
+    fn outputs_state(&self) -> PyResult<String> {
+        serde_json::to_string(&self.board()?.outputs_state()).map_err(|e| error(e.to_string()))
+    }
+    /// The frame each scanning output shows now, as
+    /// (output, sequence, width, height, RGBA bytes).
+    fn display_frames<'py>(&self, py: Python<'py>) -> PyResult<Vec<Frame<'py>>> {
+        Ok(self
+            .board()?
+            .display_frames()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.output,
+                    f.sequence,
+                    f.width,
+                    f.height,
+                    PyBytes::new(py, &f.rgba),
+                )
+            })
+            .collect())
+    }
     /// Latest scanout frame per output since the previous call, as
     /// (output, sequence, width, height, RGBA bytes).
     fn take_frames<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Frame<'py>>> {
@@ -1916,12 +2015,6 @@ impl Board {
         Ok(self.board()?.range_digest(address, length).to_string())
     }
     fn state(&self, py: Python<'_>) -> PyResult<String> {
-        if let Some(Backend::Xp4(session)) = &self.backend {
-            return py
-                .import("json")?
-                .call_method1("dumps", (session.state(py, false)?,))?
-                .extract();
-        }
         let mut state = self.board()?.state();
         let serializer = py.import("json")?;
         for (name, object) in &self.objects {
@@ -1974,4 +2067,3 @@ pub struct NandMedium(fujimod_emulator_devices::parts::nand::Nand);
 pub(super) use context::DeviceContext;
 pub(super) use storage::{normalize_card_files, persistent_packet};
 pub(super) use xp4::Xp4;
-

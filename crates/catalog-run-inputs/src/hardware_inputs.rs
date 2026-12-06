@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub struct Empty {}
 
 /// Declared adc input facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetAdcInput"))]
@@ -29,7 +29,7 @@ pub struct AdcInput {
 }
 
 /// Declared select facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSelect"))]
@@ -43,7 +43,7 @@ pub struct Select {
 }
 
 /// Declared sd card format facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSdCardFormat"))]
@@ -59,7 +59,7 @@ pub struct SdCardFormat {
 }
 
 /// Declared card facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetCard"))]
@@ -75,7 +75,7 @@ pub struct Card {
 }
 
 /// Declared interval facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetInterval"))]
@@ -89,7 +89,7 @@ pub struct Interval {
 }
 
 /// Declared exe m facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetKeyOverride"))]
@@ -103,7 +103,7 @@ pub struct KeyOverride {
 }
 
 /// Explicit electrical predicates selected for a named control during a rehearsal.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetControlOverride"))]
@@ -113,7 +113,7 @@ pub struct ControlOverride {
 }
 
 /// Declared gpio gpio facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPadLevel"))]
@@ -127,7 +127,7 @@ pub struct PadLevel {
 }
 
 /// Declared external inputs facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetExternalInputs"))]
@@ -137,7 +137,7 @@ pub struct ExternalInputs {
 }
 
 /// Declared code witnesses facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetCodeWindow"))]
@@ -152,7 +152,7 @@ pub struct CodeWindow {
 }
 
 /// Declared diagnostics facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetDiagnostic"))]
@@ -173,7 +173,7 @@ pub struct Diagnostic {
 }
 
 /// Declared result query facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetResultQuery"))]
@@ -189,7 +189,7 @@ pub struct ResultQuery {
 }
 
 /// Declared firmwares facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetAutofocusObservations"))]
@@ -219,7 +219,7 @@ pub struct AutofocusObservations {
 }
 
 /// Declared shutter facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetShutter"))]
@@ -233,7 +233,7 @@ pub struct Shutter {
 }
 
 /// Declared autofocus gate facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetAutofocusGate"))]
@@ -271,7 +271,7 @@ pub struct AutofocusGate {
 }
 
 /// SD card in the slot at power-on: identity, size and filesystem.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSdCardInput"))]
@@ -289,7 +289,7 @@ pub struct SdCardInput {
 }
 
 /// The card in the slot of one SD host at power-on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSdSlotCard"))]
@@ -298,10 +298,22 @@ pub struct SdSlotCard {
     pub card: SdCardInput,
     /// Base of the SD host whose slot holds the card.
     pub host_base: u64,
+    /// Whether the card is in the slot at power-on. Omitted, true. An empty
+    /// slot keeps its SD host, and a run's card for that slot fills it.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub present: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 /// Refresh-rate level the DRAM device reports to its controller.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetDramRefreshInput"))]
@@ -313,7 +325,7 @@ pub struct DramRefreshInput {
 }
 
 /// A register-file part on an I2C bus at power-on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetI2cPartInput"))]
@@ -393,7 +405,7 @@ pub struct TouchChipInput {
 }
 
 /// An X-mount lens attached at power-on, answering on its serial link.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLensInput"))]
@@ -430,7 +442,7 @@ pub struct LensInput {
 
 /// Body flash records of a registered lens: an asset holding the bytes of
 /// each flash region in order.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLensRegistration"))]
@@ -446,7 +458,7 @@ pub struct LensRegistration {
 }
 
 /// The shutter's motor and position sensors on the GPIO banks.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetShutterInput"))]
@@ -470,7 +482,7 @@ pub struct ShutterInput {
 }
 
 /// Keys whose GPIO inputs also reach external interrupt lines.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetKeyLines"))]
@@ -484,7 +496,7 @@ pub struct KeyLinesInput {
 }
 
 /// GPIO pads wired to level-sensitive processor interrupt inputs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetGpioInterrupts"))]
@@ -496,7 +508,7 @@ pub struct GpioInterruptsInput {
 }
 
 /// One GPIO pad held onto a processor interrupt input while at its active level.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetGpioInterruptRoute"))]
@@ -512,7 +524,7 @@ pub struct GpioInterruptRoute {
 }
 
 /// Command dials whose quadrature phases drive countdown timer channels' count inputs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetCountdownDials"))]
@@ -523,8 +535,40 @@ pub struct CountdownDialsInput {
     pub dials: Vec<CountdownDial>,
 }
 
+/// Command dials whose quadrature phases are analog levels on pairs of ADC channels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetAdcDials"))]
+pub struct AdcDialsInput {
+    /// Declared basis.
+    pub basis: String,
+    /// Each dial and the two channels that carry its phases.
+    pub dials: Vec<AdcDial>,
+}
+
+/// One command dial whose two phase lines are ADC channels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetAdcDial"))]
+pub struct AdcDial {
+    /// Physical control id the host turns.
+    pub control: String,
+    /// ADC channels of the two phase lines (phase bit 1, then bit 0).
+    pub channels: [u64; 2],
+    /// Sample of a phase line at its low level.
+    pub low: u16,
+    /// Sample of a phase line at its high level.
+    pub high: u16,
+    /// Ticks between successive edges of one turn.
+    pub phase_ticks: u64,
+    /// Gray-code phase at rest (first channel in bit 1, second in bit 0).
+    pub rest_phase: u8,
+}
+
 /// One command dial wired to a countdown timer channel's count inputs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetCountdownDial"))]
@@ -541,7 +585,7 @@ pub struct CountdownDial {
 
 /// Frame period of the imaging pipeline: the frame sync, the statistics
 /// engine and the frame laws of the imaging register blocks.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetImagingFrames"))]
@@ -553,7 +597,7 @@ pub struct ImagingFramesInput {
 }
 
 /// Instruction throughput of each core against the tick clock.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetExecutionClock"))]
@@ -565,7 +609,7 @@ pub struct ExecutionClock {
 }
 
 /// PLLs running at kernel entry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPllInput"))]
@@ -577,7 +621,7 @@ pub struct PllInput {
 }
 
 /// Declared gpio input facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetGpioInput"))]
@@ -589,7 +633,7 @@ pub struct GpioInput {
 }
 
 /// Declared inputs gpio facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetInputsGpio"))]
@@ -604,7 +648,7 @@ pub struct InputsGpio {
 }
 
 /// Declared power facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPower"))]
@@ -636,7 +680,7 @@ pub struct Power {
 }
 
 /// One further write-only display panel on the serial bus.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPanelRoute"))]
@@ -650,7 +694,7 @@ pub struct PanelRoute {
 }
 
 /// Declared hardwarereset inputs facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetHardwareresetInputs"))]
@@ -664,12 +708,14 @@ pub struct HardwareresetInputs {
     pub mcu_packet_hex: String,
     /// Declared power.
     pub power: Power,
-    /// Declared usb connected.
+    /// Whether a USB cable is connected at power-on: a run's choice; a body
+    /// rests with none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usb_connected: bool,
 }
 
 /// Declared words facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetWords"))]
@@ -683,7 +729,7 @@ pub struct Words {
 }
 
 /// Declared loader handoff facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLoaderHandoff"))]
@@ -709,7 +755,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// Declared processed frame input facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetProcessedFrameInput"))]
@@ -722,20 +768,8 @@ pub struct ProcessedFrameInput {
     pub luma: u64,
 }
 
-/// Declared read gate facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(rename = "ResetReadGate"))]
-pub struct ReadGate {
-    /// Declared mask.
-    pub mask: u64,
-    /// Declared register.
-    pub register: u64,
-}
-
 /// Declared statistics scene facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetStatisticsScene"))]
@@ -753,7 +787,7 @@ pub struct StatisticsScene {
 }
 
 /// Declared sensor input facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSensorInput"))]
@@ -764,14 +798,12 @@ pub struct SensorInput {
     pub frame_active_ticks: u64,
     /// Declared frame period ticks.
     pub frame_period_ticks: u64,
-    /// Declared read gate.
-    pub read_gate: ReadGate,
     /// Declared statistics scene.
     pub statistics_scene: StatisticsScene,
 }
 
 /// Contents behind a memory-mapped flash read aperture.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetFlashApertureContents"))]
@@ -786,7 +818,7 @@ pub struct FlashApertureContents {
 }
 
 /// Declared NOR register device and array behind one flash-aperture chip select.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetFlashApertureNor"))]
@@ -812,7 +844,7 @@ pub struct FlashApertureNor {
 }
 
 /// Declared serial flash geometry facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSerialFlashGeometry"))]
@@ -830,7 +862,7 @@ pub struct SerialFlashGeometry {
 }
 
 /// Declared serial flash facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSerialFlash"))]
@@ -846,7 +878,7 @@ pub struct SerialFlash {
 }
 
 /// Declared power registers facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPowerRegisters"))]
@@ -866,7 +898,7 @@ pub struct PowerRegisters {
 }
 
 /// Declared disable writes facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetDisableWrites"))]
@@ -877,8 +909,23 @@ pub struct DisableWrites {
     pub value: u64,
 }
 
+/// Declared wake alarm facts: writing 1 to `enable` arms the countdown last
+/// written to the stored register `seconds`, and writing 0 disarms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetPowerAlarm"))]
+pub struct PowerAlarm {
+    /// Declared basis.
+    pub basis: String,
+    /// Declared enable register.
+    pub enable: u64,
+    /// Declared stored countdown register.
+    pub seconds: u64,
+}
+
 /// Declared strobe facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetStrobe"))]
@@ -892,7 +939,7 @@ pub struct Strobe {
 }
 
 /// Declared rtc facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetRtc"))]
@@ -921,14 +968,23 @@ pub struct Rtc {
     pub ticks_per_second: u64,
     /// Declared valid mask.
     pub valid_mask: u64,
+    /// Allow reading the staged seconds halves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage_readback: bool,
+    /// Allow a repeated retained commit when no retained words were rewritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idempotent_retained_commit: bool,
 }
 
 /// Declared power checksum registers facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetPowerChecksumRegisters"))]
 pub struct PowerChecksumRegisters {
+    /// Declared wake alarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<PowerAlarm>,
     /// Declared basis.
     pub basis: String,
     /// Declared chip select.
@@ -945,7 +1001,7 @@ pub struct PowerChecksumRegisters {
 }
 
 /// Declared spi inputs facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSpiInputs"))]
@@ -966,7 +1022,7 @@ pub struct SpiInputs {
 }
 
 /// One GPIO pad.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetGpioPad"))]
@@ -980,7 +1036,7 @@ pub struct GpioPad {
 /// Declared in-body stabilizer controller behind one SPI port: its GPIO
 /// wiring, its boot delay and its command replies. The link protocol is
 /// observed behavior; the boot delay and reply data are declared.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetStabilizerLink"))]
@@ -1004,7 +1060,7 @@ pub struct StabilizerLink {
 }
 
 /// Declared temperature input facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetTemperatureInput"))]
@@ -1016,7 +1072,7 @@ pub struct TemperatureInput {
 }
 
 /// One register of a declared sub-CPU register file.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSubCpuRegister"))]
@@ -1030,7 +1086,7 @@ pub struct SubCpuRegister {
 }
 
 /// Declared register-file peer behind one serial port.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSubCpu"))]
@@ -1052,7 +1108,7 @@ pub struct SubCpuInputs {
 
 /// USB port of a body: VBUS reaches a GPIO input pin, and a host on the data
 /// lines negotiates `speed` ("high" or "super").
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetUsbCable"))]
@@ -1069,7 +1125,7 @@ pub struct UsbCableInput {
 
 /// USB PHY programming-port state at reset: the 32 indexed register bytes and
 /// the parallel-interface configuration word.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetUsbPhy"))]
@@ -1085,7 +1141,7 @@ pub struct UsbPhyInput {
 /// Seconds count in four consecutive sub-CPU registers, least significant
 /// byte first, that advances with device time while its hold register's bit 0
 /// is set.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSubCpuClock"))]
@@ -1103,7 +1159,7 @@ pub struct SubCpuClock {
 }
 
 /// Declared byte-frame register peer behind one serial port.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetBatteryGauge"))]
@@ -1118,7 +1174,7 @@ pub struct BatteryGaugeInputs {
 }
 
 /// Declared serial port with nothing attached.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetIdleSerialPort"))]
@@ -1130,7 +1186,7 @@ pub struct IdleSerialPort {
 }
 
 /// Declared uniform scene the imaging statistics engine sums.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetZoneStatistics"))]
@@ -1152,7 +1208,7 @@ pub struct ZoneStatistics {
 /// high byte) of one select on the imaging control page's register bus.
 /// The zone sums scale by value / reference; before the pair is written the
 /// sums are the declared ones.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZoneExposure {
@@ -1169,7 +1225,7 @@ pub struct ZoneExposure {
 }
 
 /// Declared uniform image a live-view output unit writes at each frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLiveViewImage"))]
@@ -1201,7 +1257,7 @@ pub struct LiveViewImage {
 /// reprograms the color unit 0xfff47000 (film matrix, curves, white-balance
 /// gains) for every live-view frame, so the unit develops this scene with the
 /// words it holds when the frame completes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLiveViewFilm"))]
@@ -1222,7 +1278,7 @@ pub struct LiveViewFilm {
 }
 
 /// Declared per-site light of the film scene's wall in camera space.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetCameraRawRadiance"))]
@@ -1235,7 +1291,7 @@ pub struct CameraRawRadiance {
 
 /// Host RGB image of a live-view output unit: an asset holding rows of red,
 /// green and blue bytes, sampled into the programmed buffer at each frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetLiveViewHostImage"))]
@@ -1254,7 +1310,7 @@ pub struct LiveViewHostImage {
 
 /// Declared sensor data of the still read-out: a profile the read-out unit
 /// writes into the line count, destination and stride the firmware programmed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetSensorFrame"))]
@@ -1268,7 +1324,7 @@ pub struct SensorFrame {
 /// Declared still development: the register blocks that develop the
 /// read-out and scale the picture, acting on the registers the firmware
 /// programs, with a declared approximation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetStillDevelopment"))]
@@ -1301,7 +1357,7 @@ pub struct StillDevelopment {
 
 /// Declared body calibration records in flash: bytes the firmware reads
 /// from its factory calibration stores, placed past the installed update.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetFlashCalibration"))]
@@ -1313,7 +1369,7 @@ pub struct FlashCalibration {
 }
 
 /// One declared calibration record.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetFlashCalibrationRecord"))]
@@ -1328,7 +1384,7 @@ pub struct FlashCalibrationRecord {
 
 /// Declared contents of one statistics engine output buffer: an asset
 /// holding the little-endian u32 words written each frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", schemars(rename = "ResetStatisticsBuffer"))]
@@ -1348,8 +1404,278 @@ pub struct StatisticsBuffer {
     pub light_words: Vec<u32>,
 }
 
+/// Storage DMA channels of the XP4 that follow a linked descriptor list
+/// (`+0x24` bit 0) the way an audio channel does, raising their interrupt at
+/// the end of the list only. Read by the board option `storage_dma_linked`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4StorageDmaLinked"))]
+pub struct Xp4StorageDmaLinked {
+    /// Declared basis.
+    pub basis: String,
+    /// Storage DMA channels (0..15) that follow a linked descriptor list.
+    pub channels: Vec<u64>,
+}
+
+/// Storage DMA channels of the XP4 that carry sound: a peripheral FIFO side
+/// that moves at the far end's pace, linked descriptor lists, and the
+/// channel interrupt at the end of a list only. Read by the board option
+/// `storage_dma_audio`, with the processor's `cpu-tick` clock as its tick
+/// rate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4StorageDmaAudio"))]
+pub struct Xp4StorageDmaAudio {
+    /// Declared basis.
+    pub basis: String,
+    /// Storage DMA channels (0..15) that carry sound.
+    pub channels: Vec<u64>,
+    /// Bytes a second a FIFO side moves.
+    pub bytes_per_second: u64,
+    /// A linked block completes without raising the channel interrupt; only
+    /// the end of the list does.
+    pub irq_at_end: bool,
+}
+
+impl Xp4StorageDmaAudio {
+    /// Refuse an empty basis or channel list, a repeated channel, a channel
+    /// outside the sixteen storage DMA channels and a zero byte rate.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || self.channels.is_empty() || self.bytes_per_second == 0 {
+            return Err(
+                "XP4 storage DMA audio channels require a basis, a channel and a byte rate".into(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &channel in &self.channels {
+            if channel >= 16 || !seen.insert(channel) {
+                return Err(format!(
+                    "XP4 storage DMA audio channel {channel} is repeated or out of range"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The frame length of one readout of an XP4 body's image sensor: while
+/// sensor register 0x01 holds `readout`, a frame lasts as long as the sensor
+/// command block's timing generator programs (lines at +0x194, line length
+/// in clocks of `clock_hz` at +0x198), except the still read-out, whose
+/// shutter line (the 16-bit word at `shutter_register`) is 0 or 1. Other
+/// frames keep the declared stand-in frame period. Read by the board option
+/// `imaging_frame_timing`, with the processor's `cpu-tick` clock as its tick
+/// rate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4SensorFrameTiming"))]
+pub struct Xp4SensorFrameTiming {
+    /// Declared basis.
+    pub basis: String,
+    /// The value of sensor register 0x01 that selects the timed readout.
+    pub readout: u8,
+    /// Sensor register of the shutter line's low byte (the next one holds the
+    /// high byte).
+    pub shutter_register: u16,
+    /// Clock of the timing generator's line length.
+    pub clock_hz: u64,
+}
+
+impl Xp4SensorFrameTiming {
+    /// Refuse an empty basis and a zero clock.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || self.clock_hz == 0 {
+            return Err("XP4 sensor frame timing requires a basis and a clock".into());
+        }
+        Ok(())
+    }
+}
+
+/// The XP4 video unit (an Arm Mali-V61 style host interface; the X-T4 drives
+/// it from both its H.264 and H.265 encoder paths). Read by the board option
+/// `mali_v61`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4Video"))]
+pub struct Xp4Video {
+    /// Declared basis.
+    pub basis: String,
+    /// Register window base.
+    pub base: u64,
+    /// Interrupt line of the unit.
+    pub irq: u64,
+    /// Ticks from a doorbell to the pass that answers it (a stand-in).
+    pub ticks: u64,
+    /// VPU address of the first queue page the driver maps.
+    pub queues: u64,
+    /// The codec of the recording the unit stands in for. The firmware takes
+    /// a header buffer of any other codec as a fault and stops, so this must
+    /// match the movie format the run selects (the stock default is H.264).
+    pub encoder: Xp4VideoEncoder,
+}
+
+/// The codec whose NAL units the stand-in video unit returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4VideoEncoder"))]
+pub enum Xp4VideoEncoder {
+    /// Flat grey H.264 pictures of a stand-in size.
+    H264,
+    /// Fixed stand-in H.265 NAL units (not a decodable stream).
+    H265,
+}
+
+impl Xp4Video {
+    /// Refuse an empty basis, an unaligned window and a zero answer delay.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || !self.base.is_multiple_of(0x1000) || self.ticks == 0 {
+            return Err(
+                "XP4 video unit requires a basis, a page-aligned base and a non-zero delay".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The XP4 still develop from the sensor: a full-height sensor RAW DMA
+/// frame is the still picture, written from the host scene, and RECC
+/// develops its bands from the picture it recorded through the colour pages
+/// the firmware programs (film simulations among them). Read by the board
+/// options `imaging_still_scene` and the RECC and RESZ `still_engines` rows,
+/// only when the host selects the modelled still data path
+/// (`XT5_STILL_PATH=real`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4StillDevelop"))]
+pub struct Xp4StillDevelop {
+    /// Declared basis.
+    pub basis: String,
+    /// Optical black margin of the still read-out: samples on the left,
+    /// lines at the top.
+    pub optical_black: [u32; 2],
+    /// Fewest lines a sensor RAW DMA frame has to be a still picture;
+    /// shorter frames (live-view strips) keep the plain read-out.
+    pub min_lines: u32,
+    /// X-Trans site (line, sample) of the first sample of a RAW the firmware
+    /// reads back from a RAF file (RAW CONVERSION); absent, such bands refuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_site: Option<[u8; 2]>,
+    /// The sensor's daylight white balance (green, red, blue levels, as the
+    /// body's RAF WB_GRBLevelsStandard daylight entry); absent, the X-T5
+    /// sensor model's colour response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_daylight: Option<[u16; 3]>,
+    /// Samples each colour statistics cell sums (split 2 : 5 : 2 over the
+    /// red, green and blue X-Trans sites), as the firmware counts them when it
+    /// subtracts the pedestal; absent, the statistics model's own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistics_cell_samples: Option<u32>,
+    /// Samples each colour statistics cell sums while the sensor reads out
+    /// the still picture (the shutter line of `sensor_exposure` is 0 or 1);
+    /// absent, `statistics_cell_samples`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_statistics_cell_samples: Option<u32>,
+    /// How the sensor's registers set the exposure the read-out and the
+    /// metering statistics see; absent, the X-T5 gain-only law.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_exposure: Option<Xp4SensorExposure>,
+    /// Level per sample of the optical-black statistics blocks the input
+    /// buffer writes at every frame (the firmware measures the still
+    /// read-out's black from them); absent, none are written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_black_level: Option<u32>,
+}
+
+/// How a still develop's sensor registers set its exposure: a frame of a
+/// known readout exposes its length less the shutter line, at the analog gain
+/// 4095 / (4095 - code); a frame whose shutter line is 0 or 1 is the still
+/// read-out, which the mechanical shutter times.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4SensorExposure"))]
+pub struct Xp4SensorExposure {
+    /// Register of the 12-bit gain code's bits 7..0 (the next holds bits 11..8).
+    pub gain_register: u16,
+    /// Register of the shutter line's low byte (the next holds the high byte).
+    pub shutter_register: u16,
+    /// Register whose value selects the readout.
+    pub readout_register: u16,
+    /// Frame length in lines of each known readout: [readout value, lines].
+    pub readout_lines: Vec<[u32; 2]>,
+    /// Exposed lines that integrate as long as the reference exposure.
+    pub reference_lines: u32,
+    /// Register the firmware writes when it programs the sensor; before it
+    /// has, a zero shutter line isn't a still read-out.
+    pub programmed_register: u16,
+    /// The still read-out's exposure in thousandths of the last live frame's.
+    pub still_permille: u32,
+}
+
+impl Xp4StillDevelop {
+    /// Refuse an empty basis and a zero line count.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || self.min_lines == 0 {
+            return Err("XP4 still develop requires a basis and a line count".into());
+        }
+        if self
+            .file_site
+            .is_some_and(|site| site.iter().any(|&v| v >= 6))
+        {
+            return Err("XP4 still develop file site must lie in the 6 x 6 X-Trans tile".into());
+        }
+        if self.sensor_daylight.is_some_and(|l| l.contains(&0))
+            || self.statistics_cell_samples.is_some_and(|n| n < 9)
+        {
+            return Err("XP4 still develop sensor levels and cell samples must be positive".into());
+        }
+        if self.still_statistics_cell_samples.is_some_and(|n| n < 9)
+            || self.optical_black_level == Some(0)
+        {
+            return Err("XP4 still develop still cells and optical black must be positive".into());
+        }
+        if let Some(law) = &self.sensor_exposure
+            && (law.readout_lines.is_empty()
+                || law
+                    .readout_lines
+                    .iter()
+                    .any(|&[mode, lines]| mode > 0xff || lines == 0)
+                || law.reference_lines == 0
+                || law.still_permille == 0)
+        {
+            return Err("XP4 sensor exposure needs readouts of 8-bit values and positive lines, reference lines and still exposure".into());
+        }
+        Ok(())
+    }
+}
+
+impl Xp4StorageDmaLinked {
+    /// Refuse an empty basis or channel list, a repeated channel and a
+    /// channel outside the sixteen storage DMA channels.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.basis.trim().is_empty() || self.channels.is_empty() {
+            return Err("XP4 storage DMA linked channels require a basis and a channel".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &channel in &self.channels {
+            if channel >= 16 || !seen.insert(channel) {
+                return Err(format!(
+                    "XP4 storage DMA linked channel {channel} is repeated or not one of 0..15"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Declared hardware reset facts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HardwareReset {
@@ -1429,6 +1755,21 @@ pub struct HardwareReset {
     /// Declared serial flash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_flash: Option<SerialFlash>,
+    /// Declared XP4 storage DMA channels that follow a linked descriptor list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_storage_dma_linked: Option<Xp4StorageDmaLinked>,
+    /// Declared XP4 storage DMA channels that carry sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_storage_dma_audio: Option<Xp4StorageDmaAudio>,
+    /// Declared XP4 video unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_video: Option<Xp4Video>,
+    /// Declared XP4 still develop from the sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_still_develop: Option<Xp4StillDevelop>,
+    /// Declared frame timing of one XP4 sensor readout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp4_sensor_frame_timing: Option<Xp4SensorFrameTiming>,
     /// Declared shutter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<ShutterInput>,
@@ -1441,6 +1782,9 @@ pub struct HardwareReset {
     /// Declared command dials on countdown timer channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countdown_dials: Option<CountdownDialsInput>,
+    /// Declared command dials on pairs of ADC channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adc_dials: Option<AdcDialsInput>,
     /// Declared frame period of the imaging pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imaging_frames: Option<ImagingFramesInput>,
@@ -1465,51 +1809,96 @@ pub struct HardwareReset {
     pub temperature_input: Option<TemperatureInput>,
 }
 
-/// Stable schema identity for explicit body reset inputs.
-pub const HARDWARE_INPUTS_SCHEMA_URI: &str =
-    "https://fujimod.com/schemas/emulator-hardware-inputs.generated.schema.json";
-
-/// A named set of reset inputs for one body hardware profile.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct HardwareInputs {
-    /// Schema identity.
-    #[serde(rename = "$schema")]
-    pub schema_uri: String,
-    /// Document version.
-    pub schema: u32,
-    /// Input profile identity.
-    pub id: String,
-    /// Body receiving these inputs.
-    pub body_id: String,
-    /// Declared external and reset values.
-    pub reset: HardwareReset,
-}
-
-impl HardwareInputs {
-    /// Resolve a bundled body reset-input document by its stable identity.
-    pub fn bundled(id: &str) -> Result<Self, String> {
-        fujimod_catalog_identity::validate_id(id)?;
-        let document = super::BUNDLED_HARDWARE_INPUTS
-            .iter()
-            .find_map(|(candidate, document)| (*candidate == id).then_some(*document))
-            .ok_or_else(|| format!("unsupported hardware-input profile: {id}"))?;
-        let inputs: Self = serde_json::from_str(document)
-            .map_err(|error| format!("hardware-input profile {id}: {error}"))?;
-        if inputs.schema != 1 || inputs.schema_uri != HARDWARE_INPUTS_SCHEMA_URI || inputs.id != id
-        {
-            return Err(format!(
-                "hardware-input profile {id} schema or identity differs"
-            ));
-        }
-        fujimod_catalog_identity::validate_id(&inputs.body_id)?;
-        Ok(inputs)
-    }
-}
-
 /// Panel transport words, chip-selection conditions, framing and endpoint index.
 pub type PanelContract = (Vec<u64>, Vec<u64>, Vec<Option<u64>>, u64);
 
 /// Serial endpoint index, configuration, selection, read support and register inputs.
 pub type SerialEndpointInputs = (u64, u64, Vec<u64>, bool, Vec<Vec<u64>>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_frame_timing_refuses_no_basis_and_no_clock() {
+        let timing = |basis: &str, clock_hz| Xp4SensorFrameTiming {
+            basis: basis.into(),
+            readout: 0,
+            shutter_register: 0x18,
+            clock_hz,
+        };
+        assert!(timing("declared", 72_000_000).validate().is_ok());
+        assert!(timing(" ", 72_000_000).validate().is_err());
+        assert!(timing("declared", 0).validate().is_err());
+    }
+
+    #[test]
+    fn audio_storage_channels_refuse_repeats_out_of_range_empty_lists_and_no_rate() {
+        let audio = |channels: Vec<u64>, bytes_per_second| Xp4StorageDmaAudio {
+            basis: "declared".into(),
+            channels,
+            bytes_per_second,
+            irq_at_end: true,
+        };
+        assert!(audio(vec![4, 8], 384_000).validate().is_ok());
+        assert!(audio(vec![], 384_000).validate().is_err());
+        assert!(audio(vec![4, 4], 384_000).validate().is_err());
+        assert!(audio(vec![16], 384_000).validate().is_err());
+        assert!(audio(vec![4], 0).validate().is_err());
+    }
+
+    #[test]
+    fn the_video_unit_refuses_an_empty_basis_an_unaligned_base_and_no_delay() {
+        let video = |basis: &str, base, ticks| Xp4Video {
+            basis: basis.into(),
+            base,
+            irq: 138,
+            ticks,
+            queues: 0x1007_9000,
+            encoder: Xp4VideoEncoder::H265,
+        };
+        assert!(video("declared", 0xffe0_0000, 54_000).validate().is_ok());
+        assert!(video(" ", 0xffe0_0000, 54_000).validate().is_err());
+        assert!(video("declared", 0xffe0_0010, 54_000).validate().is_err());
+        assert!(video("declared", 0xffe0_0000, 0).validate().is_err());
+    }
+
+    #[test]
+    fn linked_storage_channels_refuse_repeats_out_of_range_and_empty_lists() {
+        let linked = |channels: Vec<u64>| Xp4StorageDmaLinked {
+            basis: "declared".into(),
+            channels,
+        };
+        assert!(linked(vec![1, 4]).validate().is_ok());
+        assert!(linked(vec![]).validate().is_err());
+        assert!(linked(vec![1, 1]).validate().is_err());
+        assert!(linked(vec![16]).validate().is_err());
+        let mut unexplained = linked(vec![1]);
+        unexplained.basis = " ".into();
+        assert!(unexplained.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    use super::Rtc;
+    use serde_json::json;
+
+    #[test]
+    fn rtc_options_default_off_and_round_trip_when_enabled() {
+        let base = json!({"control":100, "read_low":101, "read_high":102,
+            "stage_low":103, "stage_high":104, "commit_value":514,
+            "valid_mask":2, "retained_valid_mask":1,
+            "strobe":{"mask":512, "set_through_ticks":2, "clear_from_ticks":5},
+            "initial_control":0, "initial_seconds":0, "ticks_per_second":10});
+        let rtc: Rtc = serde_json::from_value(base.clone()).unwrap();
+        assert!(!rtc.stage_readback && !rtc.idempotent_retained_commit);
+        assert_eq!(serde_json::to_value(&rtc).unwrap(), base);
+        let mut enabled = base;
+        enabled["stage_readback"] = true.into();
+        enabled["idempotent_retained_commit"] = true.into();
+        let rtc: Rtc = serde_json::from_value(enabled.clone()).unwrap();
+        assert!(rtc.stage_readback && rtc.idempotent_retained_commit);
+        assert_eq!(serde_json::to_value(rtc).unwrap(), enabled);
+    }
+}

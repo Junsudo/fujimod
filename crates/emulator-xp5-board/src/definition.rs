@@ -1,6 +1,6 @@
 //! Caller-described XP5 graphs shared by language bindings.
-use fujimod_catalog_configuration::RunEngine;
 use crate::{board, boot, session::Inputs};
+use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator::board::{InterruptMap, InterruptRegisters, aprofile, bus::Mode, factory};
 use fujimod_emulator_cpu::{Model, arm64};
 use fujimod_emulator_devices::graph::DeviceWindow;
@@ -69,11 +69,14 @@ pub struct Display {
     base: u64,
     period_ns: Option<u64>,
     raw_formats: [Option<String>; 4],
+    #[serde(default)]
+    converted_osd: display::ConvertedOsd,
 }
 impl Display {
     fn config(self) -> Result<(u64, display::Config), String> {
         let mut config = display::Config {
             period_ns: self.period_ns,
+            converted_osd: self.converted_osd,
             ..Default::default()
         };
         for (format, source) in config.raw_formats.iter_mut().zip(self.raw_formats) {
@@ -114,12 +117,15 @@ pub struct Interrupts {
     distributor: u64,
     redistributor: u64,
     stride: u64,
+    /// The implemented Security states; one unless declared as two.
+    #[serde(default)]
+    security_states: fujimod_emulator_devices::gic::SecurityStates,
     initial: Vec<InterruptWrite>,
 }
 impl Interrupts {
     fn open(self) -> Result<InterruptMap, String> {
         let cores = self.affinities.len();
-        let mut gic = Gic::new(self.affinities, self.lines)?;
+        let mut gic = Gic::new(self.affinities, self.lines, self.security_states)?;
         for write in self.initial {
             match write {
                 InterruptWrite::Distributor {
@@ -211,6 +217,7 @@ impl Definition {
         let resources = board::Resources {
             sd: board::sd::resolve(sd, assets)?,
             counting_dial: None,
+            adc_samples: None,
             pins,
             storage,
             clocks: fujimod_emulator_devices::xp5::panel_clocks::Clocks::new(),
@@ -220,6 +227,8 @@ impl Definition {
                     request: c.request,
                     control: c.control,
                     reply: c.reply,
+                    // The catalog does not name the notify line yet.
+                    notify: None,
                     status: c.status,
                     fault: c.fault,
                 },
@@ -239,6 +248,7 @@ impl Definition {
             dials: Default::default(),
             resources,
             engine,
+            execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
             interrupts: interrupts.map(Interrupts::open).transpose()?,
             aprofile,
             images: vec![],
@@ -311,8 +321,13 @@ mod tests {
             .collect();
         session.board.write_physical(0x10000, &code).unwrap();
         inputs.gpio(&mut session, 0, 7, true).unwrap();
-        assert!(inputs.gpio_level(0, 2).unwrap(), "released button idles high");
-        session.contact_input("menu_ok_button", None, false).unwrap();
+        assert!(
+            inputs.gpio_level(0, 2).unwrap(),
+            "released button idles high"
+        );
+        session
+            .contact_input("menu_ok_button", None, false)
+            .unwrap();
         assert_eq!(
             session
                 .board
@@ -329,9 +344,18 @@ mod tests {
         assert!(!inputs.gpio_level(0, 7).unwrap());
     }
 
-    fn open(value: serde_json::Value) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
-        let definition: Definition = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        definition.open(graph(), &BTreeMap::new(), RunEngine::Unicorn, Mode::Strict, value)
+    fn open(
+        value: serde_json::Value,
+    ) -> Result<(fujimod_emulator_session::Session, Inputs), String> {
+        let definition: Definition =
+            serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        definition.open(
+            graph(),
+            &BTreeMap::new(),
+            RunEngine::Unicorn,
+            Mode::Strict,
+            value,
+        )
     }
 
     #[test]
@@ -339,9 +363,15 @@ mod tests {
         let mut none = specification();
         none.as_object_mut().unwrap().remove("controls");
         let (mut session, inputs) = open(none).unwrap();
-        let error = inputs.key(&mut session, 0, crate::session::Key::Menu, true).unwrap_err();
+        let error = inputs
+            .key(&mut session, 0, crate::session::Key::Menu, true)
+            .unwrap_err();
         assert!(error.contains("no physical controls"), "{error}");
-        assert!(session.contact_input("menu_ok_button", None, false).is_err());
+        assert!(
+            session
+                .contact_input("menu_ok_button", None, false)
+                .is_err()
+        );
     }
 
     #[test]

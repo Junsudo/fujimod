@@ -1,21 +1,37 @@
 //! The XP5 bring-up run: open a session from explicit inputs, drive it in slices and record
 //! the outcome in the run directory.
 use super::{RunFacts, Startup};
-use crate::mod_loader;
 use crate::host::{parse_gpio, parse_number, parse_stub, parse_timed_poke};
+use crate::mod_loader;
+use fujimod_catalog_resolution::ResolvedConfiguration;
 use fujimod_emulator::board::Board;
+use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use fujimod_emulator_session::Session;
-use fujimod_catalog_resolution::ResolvedConfiguration;
-use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_xp5_board::keys::Key;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// The port and pin `--gpio usb=0|1` uses for the USB cable in the timed input list.
+const USB_CABLE: u8 = u8::MAX;
 
 /// Write one little-endian word for --poke: a physical address first, else CPU0's virtual view.
-fn poke_word(board: &fujimod_emulator::board::Board, address: u64, value: u32) -> Result<(), String> {
+fn poke_word(
+    board: &fujimod_emulator::board::Board,
+    address: u64,
+    value: u32,
+) -> Result<(), String> {
     let bytes = value.to_le_bytes();
-    board.write_physical(address, &bytes)
+    board
+        .write_physical(address, &bytes)
         .or_else(|_| board.write_memory(0, address, &bytes))
         .map_err(|error| format!("poke {address:#x}: {error}"))
 }
@@ -92,7 +108,7 @@ pub struct Run {
     pub load_snapshot: Option<PathBuf>,
     pub save_snapshot: Option<PathBuf>,
     /// The original update file.
-    pub update: PathBuf,
+    pub update: crate::FirmwareFile,
     pub manifest: Option<PathBuf>,
     pub watch_pcs: Option<String>,
     /// Physical ranges `ADDR:LEN[,ADDR:LEN...]` whose writes are logged to stderr.
@@ -102,20 +118,16 @@ pub struct Run {
     pub dump: Option<String>,
     pub hash: Option<String>,
     /// The boot ROM, for a configuration that starts from it.
-    pub boot_rom: Option<PathBuf>,
-    /// A raw SD card image in place of the in-memory volume. ROM and SD starts load it read-only;
-    /// the loader start puts it in slot 1 and writes changed sectors back at the end of the run.
-    pub card_image: Option<PathBuf>,
-    /// Files on the SD card, as `(name, path)`: the startup card of a ROM or SD start, or the
-    /// slot-1 card of the loader start.
-    pub card_files: Vec<(String, PathBuf)>,
-    /// The loader start's card in SD slot 2: a raw image (changed sectors are written back at
-    /// the end of the run) or files for an in-memory volume.
-    pub second_card_image: Option<PathBuf>,
-    pub second_card_files: Vec<(String, PathBuf)>,
+    pub boot_rom: Option<crate::FirmwareFile>,
+    /// Cards by SD slot (1, and 2 on a body with a second slot). A ROM or SD start takes its
+    /// startup card from slot 1 and loads an image read-only; the loader start inserts each card
+    /// and writes an image's changed sectors back at the end of the run.
+    pub cards: std::collections::BTreeMap<u8, crate::media::CardInsert>,
     /// Scripted key presses: `t=SECONDS:KEY;...` (a leading `-` on KEY releases it).
     pub keys: Option<String>,
     pub gpio: Option<String>,
+    /// Plug an HDMI sink into the body's HDMI connector this many guest milliseconds after start.
+    pub hdmi_connect_at_ms: Option<u64>,
     pub pokes: Vec<String>,
     pub press: Option<String>,
     /// Timed dial and switch positions: `CONTROL=POSITION[@MS][,...]`.
@@ -128,10 +140,18 @@ pub struct Run {
     pub stubs: Vec<String>,
     /// Guest-memory patch file.
     pub patch_file: Option<PathBuf>,
+    /// Mod builds' RAM overlays (`ram-overlay.json` with its region files), written at the first
+    /// boundary of the run: after a loaded snapshot, before any timed patch.
+    pub ram_overlays: Vec<PathBuf>,
     /// Built mod manifests.
     pub mods: Vec<String>,
     /// Scene file replacing the configuration's scene.
     pub scene: Option<PathBuf>,
+    /// What the camera sees from its start: its picture, brightness and focus. Empty: the
+    /// flat stand-in, at the reference brightness, in focus everywhere.
+    pub scene_start: Vec<fujimod_emulator_session::SceneChange>,
+    /// Changes to what the camera sees at guest milliseconds after the start.
+    pub scene_changes: Vec<(u64, fujimod_emulator_session::SceneChange)>,
     /// Instructions per scheduler turn, replacing the configuration's.
     pub quantum: Option<usize>,
     /// Stop after this much guest time.
@@ -150,7 +170,7 @@ impl Run {
     /// A boot of `update` with no caller inputs, recording into `output`.
     pub fn new(
         configuration: ResolvedConfiguration,
-        update: PathBuf,
+        update: impl Into<crate::FirmwareFile>,
         execution_policy: ExecutionPolicy,
         output: PathBuf,
     ) -> Self {
@@ -158,7 +178,7 @@ impl Run {
             configuration,
             load_snapshot: None,
             save_snapshot: None,
-            update,
+            update: update.into(),
             manifest: None,
             watch_pcs: None,
             watch_writes: None,
@@ -167,12 +187,10 @@ impl Run {
             dump: None,
             hash: None,
             boot_rom: None,
-            card_image: None,
-            card_files: Vec::new(),
-            second_card_image: None,
-            second_card_files: Vec::new(),
+            cards: Default::default(),
             keys: None,
             gpio: None,
+            hdmi_connect_at_ms: None,
             pokes: Vec::new(),
             press: None,
             settings: None,
@@ -180,8 +198,11 @@ impl Run {
             discovery: false,
             stubs: Vec::new(),
             patch_file: None,
+            ram_overlays: Vec::new(),
             mods: Vec::new(),
             scene: None,
+            scene_start: Vec::new(),
+            scene_changes: Vec::new(),
             quantum: None,
             seconds: None,
             instruction_limit: None,
@@ -192,6 +213,33 @@ impl Run {
         }
     }
 }
+
+/// The scheduler quantum of an Interactive XP5 run, or `None` to keep the
+/// configuration's. One processor's turn is one slice: a short slice costs a
+/// wakeup per switch but keeps the timeline tight, while a long one lets a
+/// spinning processor run far past its peers before they are serviced.
+/// Measured on xt5-431 and x100vi-131 (Linux, Unicorn, 100 ms guest time):
+/// 500-1000 entries per slice is about 700 ms of host time, 5000 about
+/// 800-950 ms. The configuration's 1000 is the measured optimum, so
+/// Interactive keeps it and Exact, whose quantum is not a scheduling knob,
+/// is left to the configuration.
+///
+/// Re-calibrated at 1000, 10,000, 25,000 and 50,000 on both bodies (Linux,
+/// Unicorn, 2 s guest time, one run each): only 1000 leaves the board state
+/// byte-identical to the accepted build. Every larger slice moves a processor
+/// past a peer's interrupt deadline, so the M-core's NVIC deadline, the timer
+/// generations, the per-core instruction totals and the final `waiting` set
+/// all change; the display frames happen to stay equal, so the state is the
+/// check that matters. Host time does not improve either (xt5-431 53.7 s at
+/// 1000 vs 50.1/49.5/51.5 s at 10k/25k/50k; x100vi-131 76.1 s at 1000 vs
+/// 94.4/106.4/131.1 s), so 1000 stays.
+fn interactive_quantum(policy: ExecutionPolicy) -> Option<usize> {
+    matches!(policy, ExecutionPolicy::Interactive).then_some(INTERACTIVE_QUANTUM)
+}
+
+/// Instructions per scheduler slice in Interactive mode, measured on both
+/// XP5 bodies (see `interactive_quantum`).
+const INTERACTIVE_QUANTUM: usize = 1000;
 
 /// Host-time cadence of status lines, so a slow run is visibly alive.
 const WALL_STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -219,17 +267,23 @@ pub struct RunHost {
     limits: crate::host::Limits,
     save_snapshot: Option<PathBuf>,
     screenshot: Option<PathBuf>,
-    pc_trace: Option<(crate::TraceOutput, fujimod_emulator::board::observation::PcTrace)>,
+    pc_trace: Option<(
+        crate::TraceOutput,
+        fujimod_emulator::board::observation::PcTrace,
+    )>,
     dumps: Vec<(u64, usize)>,
     hashes: Vec<(u64, u64)>,
     card_write_back: Vec<super::loader_card::WriteBack>,
     timed_gpio: VecDeque<(u64, u64, (u8, u8, bool))>,
+    hdmi_connect_at: Option<u64>,
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
+    timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
     watch_writes: Vec<(u64, u64)>,
     watch_after: Option<(u64, u64)>,
     frames: Vec<Frame>,
     latest_frame: Option<Frame>,
+    rec_observer: Option<crate::xp5_rec::Observer>,
     phase: super::phase::PhaseRecorder,
 }
 
@@ -238,7 +292,7 @@ impl RunHost {
     pub fn open(run: Run) -> Result<Self, String> {
         let wall_start = Instant::now();
         let Run {
-            configuration,
+            mut configuration,
             load_snapshot,
             save_snapshot,
             update,
@@ -250,12 +304,10 @@ impl RunHost {
             dump,
             hash,
             boot_rom: rom_path,
-            card_image: sd_image,
-            card_files,
-            second_card_image,
-            second_card_files,
+            cards,
             keys: key_script,
             gpio: gpio_spec,
+            hdmi_connect_at_ms,
             pokes,
             press,
             settings,
@@ -263,8 +315,11 @@ impl RunHost {
             discovery,
             stubs,
             patch_file,
+            ram_overlays,
             mods: mod_specs,
             scene,
+            scene_start,
+            scene_changes,
             quantum: quantum_override,
             seconds: limit,
             instruction_limit,
@@ -298,10 +353,11 @@ impl RunHost {
         )?;
         let dumps = parse_dumps(dump.as_deref().unwrap_or_default())?;
         let hashes = parse_ranges("--hash", hash.as_deref().unwrap_or_default())?;
-        let patches = crate::patch::Schedule::from_path(
-            patch_file.as_deref(),
-            &[0..0x8000_0000, 0xfa20_0000..0xfa30_0000],
-        )?;
+        let patch_ranges = [0..0x8000_0000, 0xfa20_0000..0xfa30_0000];
+        let mut patches = crate::patch::Schedule::from_path(patch_file.as_deref(), &patch_ranges)?;
+        for overlay in &ram_overlays {
+            patches.add_ram_overlay(overlay, &patch_ranges)?;
+        }
         let keys = crate::host::parse_keys(key_script.as_deref(), press.as_deref())?
             .into_iter()
             .map(|edge| Ok((edge.delay, Key::parse(&edge.name)?, edge.pressed)))
@@ -315,21 +371,36 @@ impl RunHost {
             .split(',')
             .filter(|item| !item.trim().is_empty())
         {
-            match item.trim().split_once('@') {
-                Some((level, at)) => {
+            // `usb=1` / `usb=0` plugs or unplugs a data host's USB cable (connection status, supply
+            // and data lines together, `Inputs::usb_cable`); it is kept in the same timed list
+            // under port and pin USB_CABLE.
+            let (level, at) = match item.trim().split_once('@') {
+                Some((level, at)) => (level, Some(at)),
+                None => (item.trim(), None),
+            };
+            let parsed = match level.trim() {
+                "usb=1" => (USB_CABLE, USB_CABLE, true),
+                "usb=0" => (USB_CABLE, USB_CABLE, false),
+                other => parse_gpio(other)?,
+            };
+            match at {
+                Some(at) => {
                     let at_ms: u64 = at.trim().parse().map_err(|_| {
                         format!("--gpio {item}: the time after @ is whole milliseconds")
                     })?;
-                    timed_gpio.push((at_ms, parse_gpio(level)?));
+                    timed_gpio.push((at_ms, parsed));
                 }
-                None => gpio.push(parse_gpio(item.trim())?),
+                None => gpio.push(parsed),
             }
         }
         timed_gpio.sort_by_key(|(at_ms, _)| *at_ms);
         let watch_after_ms = match std::env::var("XT5_WATCH_AFTER_MS") {
-            Ok(value) => Some(value.trim().parse::<u64>().map_err(|_| {
-                "XT5_WATCH_AFTER_MS needs whole milliseconds".to_string()
-            })?)
+            Ok(value) => Some(
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "XT5_WATCH_AFTER_MS needs whole milliseconds".to_string())?,
+            )
             .filter(|ms| *ms > 0),
             Err(_) => None,
         };
@@ -342,20 +413,35 @@ impl RunHost {
             }
         }
         timed_pokes.sort_by_key(|(at_ms, _)| *at_ms);
-        let request = Startup {
+        let mut request = Startup {
             update,
             manifest,
             boot_rom: rom_path,
-            card_image: sd_image,
-            card_files,
-            second_card_image,
-            second_card_files,
+            cards,
             scene,
             output: Some(run_directory.clone()),
             mode,
-            quantum: quantum_override,
+            execution_policy: policy,
+            quantum: quantum_override.or_else(|| interactive_quantum(policy)),
             camera_settings,
+            flash_seeds: Vec::new(),
         };
+        let snapshot = load_snapshot
+            .as_deref()
+            .map(crate::SnapshotFile::read)
+            .transpose()?;
+        if let Some(snapshot) = &snapshot {
+            request.execution_policy = snapshot.execution_policy()?;
+        }
+        if let Some(snapshot) = &snapshot
+            && configuration
+                .configuration
+                .preset
+                .as_ref()
+                .is_none_or(|preset| preset.factory_options.cpu_backend.is_none())
+        {
+            configuration.override_cpu_backend(snapshot.cpu_backend()?)?;
+        }
         let crate::Camera {
             mut session,
             ticks_per_second,
@@ -373,20 +459,26 @@ impl RunHost {
             outputs,
             card_write_back,
         } = facts;
+        patches.add_configured(&state.patch, &patch_ranges)?;
         let inputs = inputs.ok_or("XP5 camera has no physical input handle")?;
-        if let Some(path) = load_snapshot {
-            // Restoring runs the processors to the snapshot boundary; an HVF
-            // processor starts asynchronous runs only under the interactive policy.
-            session.board.set_execution_policy(policy)?;
-            crate::load_snapshot(&mut session, &path)?;
+        for change in &scene_start {
+            session.change_scene(change)?;
         }
-        session.board.install_discovery_callee_stubs(&callee_stubs)?;
+        if let Some(snapshot) = snapshot {
+            snapshot.restore(&mut session)?;
+        }
+        session
+            .board
+            .install_discovery_callee_stubs(&callee_stubs)?;
         session.board.set_execution_policy(policy)?;
         if watch_after_ms.is_none() {
             session.board.watch_pcs(&watch_pcs)?;
             session.board.watch_writes(&watch_writes)?;
         }
-        let trace = pc_trace.as_ref().map(|output| output.begin(&session)).transpose()?;
+        let trace = pc_trace
+            .as_ref()
+            .map(|output| output.begin(&session))
+            .transpose()?;
         let fujimod = if mod_specs.is_empty() {
             None
         } else {
@@ -415,7 +507,11 @@ impl RunHost {
             Some(loaded)
         };
         for (port, pin, high) in gpio {
-            inputs.gpio(&mut session, usize::from(port), usize::from(pin), high)?;
+            if (port, pin) == (USB_CABLE, USB_CABLE) {
+                inputs.usb_cable(&mut session, high)?;
+            } else {
+                inputs.gpio(&mut session, usize::from(port), usize::from(pin), high)?;
+            }
         }
         for (address, value) in untimed_pokes {
             poke_word(&session.board, address, value)?;
@@ -454,7 +550,10 @@ impl RunHost {
                 &change.control,
                 &change.position,
             )?;
-            eprintln!("FUJIMOD XP5 set: {}={} at {} ms", change.control, change.position, change.at_ms);
+            eprintln!(
+                "FUJIMOD XP5 set: {}={} at {} ms",
+                change.control, change.position, change.at_ms
+            );
         }
         let timed_gpio = timed_gpio
             .into_iter()
@@ -464,13 +563,26 @@ impl RunHost {
             .into_iter()
             .map(|(at_ms, write)| (millisecond_tick(at_ms), at_ms, write))
             .collect();
+        let mut pictures = scene_changes;
+        pictures.sort_by_key(|(at_ms, _)| *at_ms);
+        let timed_pictures = pictures
+            .into_iter()
+            .map(|(at_ms, picture)| (millisecond_tick(at_ms), at_ms, picture))
+            .collect();
+        if hdmi_connect_at_ms.is_some() && !inputs.has_hdmi_transmitter() {
+            return Err("--hdmi-connect-at requires a board with an HDMI transmitter".into());
+        }
+        let hdmi_connect_at = hdmi_connect_at_ms.map(millisecond_tick);
         let watch_after = watch_after_ms.map(|ms| (millisecond_tick(ms), ms));
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = interrupted.clone();
         ctrlc::set_handler(move || signal.store(true, Ordering::Release))
             .map_err(|error| error.to_string())?;
-        let limits = crate::host::Limits::new(&session, instruction_limit, limit, ticks_per_second)?
-            .with_wall(wall_seconds);
+        let limits =
+            crate::host::Limits::new(&session, instruction_limit, limit, ticks_per_second)?
+                .with_wall(wall_seconds);
+        let rec_observer = (!discovery && configuration.reference.rec_readiness.is_some())
+            .then(crate::xp5_rec::Observer::default);
         eprintln!(
             "FUJIMOD XP5 session configuration={configuration_id} firmware={} policy={} quantum={quantum} run={}",
             firmware.id,
@@ -489,13 +601,17 @@ impl RunHost {
             quantum,
             run_directory: run_directory.clone(),
             start,
-            next_status: start.saturating_add(crate::host::duration_ticks(
-                status_every,
-                ticks_per_second,
-            )),
+            next_status: start
+                .saturating_add(crate::host::duration_ticks(status_every, ticks_per_second)),
             status_every,
             next_wall_status: Instant::now() + WALL_STATUS_EVERY,
-            slice: ((ticks_per_second / 1_000).max(1)).min(100_000_000),
+            slice: (ticks_per_second
+                / if policy == ExecutionPolicy::Interactive {
+                    100
+                } else {
+                    1_000
+                })
+            .clamp(1, 100_000_000),
             patches,
             fujimod,
             interrupted,
@@ -507,12 +623,15 @@ impl RunHost {
             hashes,
             card_write_back,
             timed_gpio,
+            hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
             frames: Vec::new(),
             latest_frame: None,
+            rec_observer,
             phase,
         })
     }
@@ -522,6 +641,7 @@ impl RunHost {
     /// spent, the run was interrupted, or the board went quiescent.
     pub fn step(&mut self) -> Result<bool, String> {
         let Self {
+            configuration,
             session,
             inputs,
             outputs,
@@ -538,8 +658,11 @@ impl RunHost {
             next_wall_status,
             frames,
             latest_frame,
+            rec_observer,
             timed_gpio,
+            hdmi_connect_at,
             timed_pokes,
+            timed_pictures,
             watch_pcs,
             watch_writes,
             watch_after,
@@ -551,6 +674,22 @@ impl RunHost {
             return Ok(false);
         }
         let now = session.board.now();
+        if hdmi_connect_at.is_some_and(|at| now >= at) {
+            inputs.hdmi_cable(session, true)?;
+            *hdmi_connect_at = None;
+        }
+        // A card start's configured patches wait until a core has left the boot SRAM for the
+        // firmware image in DRAM: the card's loader has then read and checked the image.
+        if patches.image_pending()
+            && (0..4).any(|core| {
+                session
+                    .board
+                    .read_register(core, fujimod_emulator_cpu::Register::Pc)
+                    .is_ok_and(|pc| pc < 0x8000_0000)
+            })
+        {
+            patches.image_entered();
+        }
         let next_patch = patches.advance(&session.board, now, *start, *ticks_per_second)?;
         if let Some(loaded) = fujimod.as_mut() {
             loaded.attach_if_ready(&mod_loader::BoardMachine(&session.board), now)?;
@@ -560,10 +699,29 @@ impl RunHost {
                 break;
             }
             timed_gpio.pop_front();
+            if (port, pin) == (USB_CABLE, USB_CABLE) {
+                inputs.usb_cable(session, high)?;
+                eprintln!(
+                    "FUJIMOD XP5 usb cable: {} at {at_ms} ms (tick {now})",
+                    u8::from(high)
+                );
+                continue;
+            }
             inputs.gpio(session, usize::from(port), usize::from(pin), high)?;
             eprintln!(
                 "FUJIMOD XP5 gpio: {port}:{pin}={} at {at_ms} ms (tick {now})",
                 u8::from(high)
+            );
+        }
+        // Research aid: GPIO levels typed into the running session (FUJIMOD_LIVE_INPUT, see
+        // fujimod_emulator_xp5_io::live_input); ADC samples, dial counts and the touch finger
+        // are read by their devices.
+        for (port, pin, high) in fujimod_emulator_xp5_io::live_input::gpio(now) {
+            inputs.gpio(session, port, pin, high)?;
+            eprintln!(
+                "FUJIMOD XP5 live gpio: {port}:{pin}={} at {} ms",
+                u8::from(high),
+                now / 1_000_000
             );
         }
         while let Some(&(at, at_ms, (address, value))) = timed_pokes.front() {
@@ -573,6 +731,14 @@ impl RunHost {
             timed_pokes.pop_front();
             poke_word(&session.board, address, value)?;
             eprintln!("FUJIMOD XP5 poke: {address:#x}={value:#x} at {at_ms} ms (tick {now})");
+        }
+        while timed_pictures.front().is_some_and(|item| item.0 <= now) {
+            let (_, at_ms, change) = timed_pictures.pop_front().unwrap();
+            session.change_scene(&change)?;
+            eprintln!(
+                "FUJIMOD XP5 scene: {} at {at_ms} ms (tick {now})",
+                change.describe()
+            );
         }
         if let Some((at, after_ms)) = *watch_after
             && at <= now
@@ -585,9 +751,15 @@ impl RunHost {
         // Stop the slice at the next scheduled host action, so it applies at its guest time.
         let until = [
             next_patch,
+            *hdmi_connect_at,
             timed_gpio.front().map(|item| item.0),
             timed_pokes.front().map(|item| item.0),
+            timed_pictures.front().map(|item| item.0),
             watch_after.map(|item| item.0),
+            (*policy == ExecutionPolicy::Interactive
+                && *status_every != Duration::ZERO
+                && *next_status > now)
+                .then_some(*next_status),
         ]
         .into_iter()
         .flatten()
@@ -597,7 +769,22 @@ impl RunHost {
             println!("{line}");
         }
         print_write_notes(&session.board, *ticks_per_second);
-        for frame in session.board.take_frames() {
+        let window_frames = session.board.take_frames();
+        if !window_frames.is_empty()
+            && let Some(observer) = rec_observer
+            && let Some(readiness) = &configuration.reference.rec_readiness
+            && observer.check(session, readiness).is_ok()
+        {
+            // A fixed-budget run can reach the screen on its last window.
+            // Check the readiness words at the boundary that published it.
+            for frame in &window_frames {
+                observer.frame(frame.output, &frame.rgba);
+            }
+            if observer.note_shooting_screen(session) {
+                *rec_observer = None;
+            }
+        }
+        for frame in window_frames {
             let bank = frame.output;
             let modeled_sequence = frame.sequence;
             *latest_frame = Some(frame.clone());
@@ -621,7 +808,7 @@ impl RunHost {
         // A guest-time cadence goes quiet when the guest advances slowly; report on host time too.
         if Instant::now() >= *next_wall_status {
             phase.record("status", &session.board, None)?;
-            let state = session.board.state();
+            let state = session.board.status_observation()?;
             eprintln!(
                 "FUJIMOD XP5 status: {}",
                 shared_boot_summary(&state, &session.board, *policy)
@@ -630,13 +817,15 @@ impl RunHost {
         }
         if *status_every != Duration::ZERO && now >= *next_status {
             phase.record("status", &session.board, None)?;
-            let state = session.board.state();
+            let state = session.board.status_observation()?;
             eprintln!(
                 "FUJIMOD XP5 status: {}",
                 shared_boot_summary(&state, &session.board, *policy)
             );
-            *next_status = now
-                .saturating_add(crate::host::duration_ticks(*status_every, *ticks_per_second));
+            *next_status = now.saturating_add(crate::host::duration_ticks(
+                *status_every,
+                *ticks_per_second,
+            ));
         }
         Ok(true)
     }
@@ -662,9 +851,7 @@ impl RunHost {
     }
 
     /// The session and its physical input handle, borrowed together for one input change.
-    pub fn parts_mut(
-        &mut self,
-    ) -> (&mut Session, &fujimod_emulator_xp5_board::session::Inputs) {
+    pub fn parts_mut(&mut self) -> (&mut Session, &fujimod_emulator_xp5_board::session::Inputs) {
         (&mut self.session, &self.inputs)
     }
 
@@ -710,6 +897,7 @@ impl RunHost {
     /// `outcome` still leaves its records.
     pub fn finish(self, outcome: Result<(), String>) -> Result<Value, String> {
         let Self {
+            configuration,
             configuration_id,
             firmware,
             policy,
@@ -732,7 +920,9 @@ impl RunHost {
         let stop_reason = if interrupted.load(Ordering::Acquire) {
             crate::host::StopReason::Other
         } else {
-            limits.stop_reason(&session).unwrap_or(crate::host::StopReason::Other)
+            limits
+                .stop_reason(&session)
+                .unwrap_or(crate::host::StopReason::Other)
         };
         eprintln!("FUJIMOD XP5 end: {}", stop_reason.name());
         let phase_write = phase.record_end(
@@ -750,10 +940,8 @@ impl RunHost {
         let card_write = card_write_back
             .iter()
             .try_for_each(|back| back.write(&session));
-        let output_finish = screenshot.map_or_else(
-            || outputs.finish(),
-            |path| outputs.screenshot(&path),
-        );
+        let output_finish =
+            screenshot.map_or_else(|| outputs.finish(), |path| outputs.screenshot(&path));
         let state = session.board.state();
         let state_write = serde_json::to_vec_pretty(&state)
             .map_err(|error| error.to_string())
@@ -795,11 +983,13 @@ impl RunHost {
         }
         Ok(json!({
             "engine": session.definition["engine"],
+            "cpu_backend": crate::cpu_backend(&configuration),
             "configuration": configuration_id,
             "firmware": firmware,
             "instructions": session.board.instruction_counts(),
             "now": session.board.now(),
             "stop_reason": stop_reason.name(),
+            "run_report": session.board.run_report()?,
             "discovery_callee_stubs": session.board.discovery_callee_stubs(),
             "run_directory": run_directory,
             "state": shared_boot_summary(&state, &session.board, policy),
@@ -810,7 +1000,10 @@ impl RunHost {
 /// The board's refusal, with where every core stood, for run records.
 fn stop_error(board: &Board, policy: ExecutionPolicy, error: String) -> String {
     let state = board.state();
-    eprintln!("FUJIMOD XP5 stop: {}", shared_boot_summary(&state, board, policy));
+    eprintln!(
+        "FUJIMOD XP5 stop: {}",
+        shared_boot_summary(&state, board, policy)
+    );
     let stop_site = state["bus"]["frontier"]
         .as_array()
         .and_then(|frontier| frontier.last());
@@ -853,16 +1046,20 @@ pub fn run_boot(run: Run) -> Result<Value, String> {
 const DUMP_LIMIT: u64 = 16 << 20;
 
 fn parse_ranges(option: &str, spec: &str) -> Result<Vec<(u64, u64)>, String> {
-    spec.split(';').filter(|item| !item.trim().is_empty()).map(|item| {
-        let (address, length) = item.split_once(':')
-            .ok_or_else(|| format!("{option} item {item:?} is not ADDR:LEN"))?;
-        let address = parse_number(address.trim())?;
-        let length = parse_number(length.trim())?;
-        if length == 0 || address.checked_add(length).is_none() {
-            return Err(format!("{option} range {item:?} is empty or overflows"));
-        }
-        Ok((address, length))
-    }).collect()
+    spec.split(';')
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| {
+            let (address, length) = item
+                .split_once(':')
+                .ok_or_else(|| format!("{option} item {item:?} is not ADDR:LEN"))?;
+            let address = parse_number(address.trim())?;
+            let length = parse_number(length.trim())?;
+            if length == 0 || address.checked_add(length).is_none() {
+                return Err(format!("{option} range {item:?} is empty or overflows"));
+            }
+            Ok((address, length))
+        })
+        .collect()
 }
 
 /// Print the `--watch-writes` notes recorded since the last call.
@@ -872,7 +1069,9 @@ fn print_write_notes(board: &fujimod_emulator::board::Board, ticks_per_second: u
         eprintln!("FUJIMOD XP5 write: {}", note.line(ticks_per_second));
     }
     if dropped > 0 {
-        eprintln!("FUJIMOD XP5 write: {dropped} more watched writes were not recorded (note bound)");
+        eprintln!(
+            "FUJIMOD XP5 write: {dropped} more watched writes were not recorded (note bound)"
+        );
     }
 }
 
@@ -890,7 +1089,11 @@ fn parse_dumps(spec: &str) -> Result<Vec<(u64, usize)>, String> {
     Ok(dumps)
 }
 
-fn print_hashes(board: &fujimod_emulator::board::Board, run_directory: &Path, ranges: &[(u64, u64)]) {
+fn print_hashes(
+    board: &fujimod_emulator::board::Board,
+    run_directory: &Path,
+    ranges: &[(u64, u64)],
+) {
     if ranges.is_empty() {
         return;
     }
@@ -921,7 +1124,10 @@ fn post_mortem(
             .map_err(|error| error.to_string())
             .and_then(|()| std::fs::write(&path, &bytes).map_err(|error| error.to_string()))
         {
-            Ok(()) => eprintln!("FUJIMOD XP5 dump: {address:#x}+{length:#x} -> {}", path.display()),
+            Ok(()) => eprintln!(
+                "FUJIMOD XP5 dump: {address:#x}+{length:#x} -> {}",
+                path.display()
+            ),
             Err(error) => eprintln!("FUJIMOD XP5 dump {address:#x}+{length:#x} failed: {error}"),
         }
     }
@@ -951,7 +1157,18 @@ mod tests {
             assert_eq!(Key::parse(name), Ok(key), "{name}");
         }
         let edges = crate::host::parse_keys(None, Some("100:REAR+,200:AEL:300")).unwrap();
-        let names: Vec<_> = edges.iter().map(|edge| (edge.delay.as_millis(), edge.name.as_str(), edge.pressed)).collect();
-        assert_eq!(names, [(100, "REAR+", true), (200, "AEL", true), (250, "REAR+", false), (500, "AEL", false)]);
+        let names: Vec<_> = edges
+            .iter()
+            .map(|edge| (edge.delay.as_millis(), edge.name.as_str(), edge.pressed))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (100, "REAR+", true),
+                (200, "AEL", true),
+                (250, "REAR+", false),
+                (500, "AEL", false)
+            ]
+        );
     }
 }

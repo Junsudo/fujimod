@@ -220,6 +220,13 @@ pub enum Model {
         #[serde(default)]
         reset_channel: Option<usize>,
     },
+    Sdio {
+        options: sd::Options,
+        module: Value,
+        irq: u32,
+        #[serde(default)]
+        reset_channel: Option<usize>,
+    },
     Timer {
         base: u64,
         routes: Vec<(usize, usize)>,
@@ -528,7 +535,9 @@ impl Device for Timers {
     }
     fn read_without_advance(&self, address: u64, size: u8, now: u64) -> Option<u64> {
         let offset = address.checked_sub(self.base)?;
-        if size != 4 || offset < 0x100 || offset & 0xf != 0
+        if size != 4
+            || offset < 0x100
+            || offset & 0xf != 0
             || self.scheduled.is_none_or(|at| now >= at)
         {
             return None;
@@ -900,6 +909,31 @@ pub fn build(
                             .get(channel)
                             .cloned()
                             .ok_or("Invalid X-Processor Pro SD reset channel")?,
+                    );
+                }
+                devices.register(base, 0x1000, Box::new(model))?
+            }
+            Model::Sdio {
+                options,
+                module,
+                irq,
+                reset_channel,
+            } => {
+                let base = options.base;
+                let mut model = sd::Controller::new_sdio(
+                    options,
+                    module,
+                    fujimod_emulator_devices::bus::InterruptLine::Shared(irq),
+                )?;
+                if let Some(channel) = reset_channel {
+                    let (lines, _) = gates
+                        .as_ref()
+                        .ok_or("X-Processor Pro SDIO reset line before its reset gates")?;
+                    model = model.with_reset(
+                        lines
+                            .get(channel)
+                            .cloned()
+                            .ok_or("Invalid X-Processor Pro SDIO reset channel")?,
                     );
                 }
                 devices.register(base, 0x1000, Box::new(model))?
@@ -1328,17 +1362,26 @@ pub fn build(
                     .collect::<Result<_, _>>()?;
                 let routes: [[u8; 3]; 2] = routes
                     .chunks(3)
-                    .map(|r| r.try_into().map_err(|_| "Display needs three IRQs per bank"))
+                    .map(|r| {
+                        r.try_into()
+                            .map_err(|_| "Display needs three IRQs per bank")
+                    })
                     .collect::<Result<Vec<_>, _>>()?
                     .try_into()
                     .map_err(|_| "Display needs two timing banks")?;
                 let model = fujimod_emulator_xp4_display::timing::XppTiming::new(
-                    bases, routes, period_ticks, stop_ticks,
+                    bases,
+                    routes,
+                    period_ticks,
+                    stop_ticks,
                 )?;
                 let mappings = model
                     .windows()
                     .into_iter()
-                    .map(|(lo, hi)| Mapping { base: lo, size: hi - lo })
+                    .map(|(lo, hi)| Mapping {
+                        base: lo,
+                        size: hi - lo,
+                    })
                     .collect();
                 devices.register_windows(mappings, Box::new(model))?
             }
@@ -1609,7 +1652,7 @@ pub fn build(
     };
     let mut board = graph.build(
         factory::Options::new(engine),
-        Bus::from_graph(mode, devices)?,
+        Bus::from_graph(mode, devices)?.shared,
         Some(interrupts),
     )?;
     for (core, config) in spec.cpus.into_iter().enumerate() {

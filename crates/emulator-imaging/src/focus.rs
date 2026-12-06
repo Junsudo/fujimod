@@ -10,11 +10,12 @@
 //! - The lens. The board attaches the virtual lens with [`attach_lens`]: a function from board
 //!   time to the focus motor position, and the motor's travel. Models that have a board time
 //!   call [`sample`] before they render, so the picture follows the motor while it moves.
-//! - `XT5_SCENE_FOCUS` (a host input outside the run definition and the checkpoint, like
-//!   `XT5_SCENE`): the lens position at which the scene is in focus. `N` is a position in lens
-//!   units, `N%` a fraction of the travel from the low end. A position outside the travel
-//!   cannot be reached, which is how a run asks for an autofocus failure. Unset: the scene is
-//!   in focus at every lens position (no blur, no phase shift), as before this module.
+//! - The scene's focus: the board's [`crate::frame::HostScene`] holds the lens position at
+//!   which the scene is in focus (the camera description's `picture_focus`, changeable while
+//!   the camera runs; a host input outside the checkpoint). `N` is a position in lens units,
+//!   `N%` a fraction of the travel from the low end. A position outside the travel cannot be
+//!   reached, which is how a run asks for an autofocus failure. None: the scene is in focus
+//!   at every lens position (no blur, no phase shift).
 //! - `XT5_FOCUS_BLUR` (optional): the blur-circle diameter, as a percentage of the picture
 //!   width, when the defocus equals the full lens travel. Unset: the attached lens's own
 //!   value ([`attach_lens`]), or 6 for a lens that gives none.
@@ -26,6 +27,10 @@
 //! Defocus is linear in the motor position: `lens position - scene position`, in lens units.
 //! The blur-circle diameter and the phase separation are both proportional to it (thin lens,
 //! small defocus). These are functional scenario values, not a calibrated lens.
+//!
+//! Known limit: each board keeps its own scene focus, but the attached lens and the sampled
+//! defocus ([`sample`], read by [`blur`] and [`phase`]) are process-wide. Two boards that
+//! render at the same time in one process share the most recently sampled defocus.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -47,7 +52,9 @@ impl SceneFocus {
                 .parse::<f64>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .ok_or_else(|| format!("{text:?} is not a lens position (N) or a travel percentage (N%)"))
+                .ok_or_else(|| {
+                    format!("{text:?} is not a lens position (N) or a travel percentage (N%)")
+                })
         };
         match text.strip_suffix('%') {
             Some(percent) => Ok(Self::Travel(number(percent)? / 100.)),
@@ -128,19 +135,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BLUR: AtomicU64 = AtomicU64::new(0);
 static PHASE: AtomicU64 = AtomicU64::new(0);
 
-/// The scenario from `XT5_SCENE_FOCUS`, `XT5_FOCUS_BLUR` and `XT5_FOCUS_PHASE`; `None` when
-/// `XT5_SCENE_FOCUS` is unset or unreadable. Read once per process.
-pub fn host_optics() -> Option<Optics> {
-    static OPTICS: OnceLock<Option<Optics>> = OnceLock::new();
+/// The blur and phase constants from `XT5_FOCUS_BLUR` and `XT5_FOCUS_PHASE`, read once per
+/// process, as an [`Optics`] whose scene focus [`host_optics`] fills in.
+fn optics_constants() -> Optics {
+    static OPTICS: OnceLock<Optics> = OnceLock::new();
     *OPTICS.get_or_init(|| {
-        let text = std::env::var("XT5_SCENE_FOCUS").ok().filter(|v| !v.trim().is_empty())?;
-        let scene = match SceneFocus::parse(&text) {
-            Ok(scene) => scene,
-            Err(error) => {
-                eprintln!("XT5_SCENE_FOCUS: {error}; the scene stays in focus");
-                return None;
-            }
-        };
         let percent = |name: &str, default: f64| {
             std::env::var(name)
                 .ok()
@@ -152,20 +151,26 @@ pub fn host_optics() -> Option<Optics> {
         let host_blur = std::env::var("XT5_FOCUS_BLUR").is_ok_and(|v| !v.trim().is_empty());
         BLUR_FROM_HOST.store(host_blur, Ordering::Relaxed);
         let optics = Optics {
-            scene,
+            scene: SceneFocus::Position(0.),
             blur_at_travel: percent("XT5_FOCUS_BLUR", DEFAULT_BLUR_AT_TRAVEL * 100.),
             phase_at_travel: percent("XT5_FOCUS_PHASE", 2.),
         };
-        let blur = match host_blur {
-            true => format!("{:.1}%", optics.blur_at_travel * 100.),
-            false => "the lens's own".into(),
-        };
-        eprintln!(
-            "XT5_SCENE_FOCUS: scene in focus at {text} (blur {blur} and phase separation {:.1}% of the width per full travel)",
-            optics.phase_at_travel * 100.
-        );
-        Some(optics)
+        if host_blur {
+            eprintln!(
+                "XT5_FOCUS_BLUR: blur {:.1}% of the width per full travel",
+                optics.blur_at_travel * 100.
+            );
+        }
+        optics
     })
+}
+
+/// The scenario of a scene in focus at `scene`, with the process's blur and phase constants.
+pub fn host_optics(scene: SceneFocus) -> Optics {
+    Optics {
+        scene,
+        ..optics_constants()
+    }
 }
 
 /// Attaches the virtual lens: `position(now)` is the focus motor position at board time `now`,
@@ -206,11 +211,12 @@ pub fn defocus_with(optics: &Optics, now: u64) -> Option<Defocus> {
     Some(optics.defocus(f64::from((lens.position)(now)), lens.min, lens.max))
 }
 
-/// Samples the lens at board time `now` and makes the result the current defocus, which
-/// [`blur`] and [`phase`] report to renderers. `None` (and no defocus) without a lens or
-/// without `XT5_SCENE_FOCUS`.
-pub fn sample(now: u64) -> Option<Defocus> {
-    let defocus = host_optics().and_then(|mut optics| {
+/// Samples the lens at board time `now` for a scene in focus at `scene` (the board's
+/// [`crate::frame::focus_of`]) and makes the result the current defocus, which [`blur`] and
+/// [`phase`] report to renderers. `None` (and no defocus) without a lens or without a scene
+/// focus.
+pub fn sample(now: u64, scene: Option<SceneFocus>) -> Option<Defocus> {
+    let defocus = scene.map(host_optics).and_then(|mut optics| {
         if !BLUR_FROM_HOST.load(Ordering::Relaxed) {
             let lens = LENS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(blur) = lens.as_ref().and_then(|lens| lens.blur_at_travel) {
@@ -243,7 +249,12 @@ pub fn phase() -> f64 {
 /// `diameter` pixels: two box passes in each direction, whose combined width matches the
 /// circle. Edges repeat the border pixel. A diameter under one pixel changes nothing.
 pub fn blur_rgb(rgb: &mut [u8], width: usize, height: usize, diameter: f64) {
-    if width == 0 || height == 0 || rgb.len() != width * height * 3 || !(diameter >= 1.) {
+    if width == 0
+        || height == 0
+        || rgb.len() != width * height * 3
+        || diameter.is_nan()
+        || diameter < 1.
+    {
         return;
     }
     // Two boxes of width b convolve to a triangle of base 2b - 1; take b = diameter / 2.
@@ -311,7 +322,7 @@ fn disc_edge_integral(u: f64) -> f64 {
 /// the picture as the lens moved).
 pub fn defocus_kernel(diameter: f64) -> Vec<f64> {
     let radius = diameter / 2.;
-    if !(radius > 1e-9) {
+    if radius.is_nan() || radius <= 1e-9 {
         return vec![1.];
     }
     let reach = radius.ceil() as isize + 1;
@@ -419,7 +430,11 @@ mod tests {
         let far = optics.defocus(2000., 0., 2000.);
         assert!((far.blur - 0.015).abs() < 1e-12);
         assert!((far.phase - 0.005).abs() < 1e-12);
-        let unreachable = Optics { scene: SceneFocus::Travel(1.5), ..optics }.defocus(2000., 0., 2000.);
+        let unreachable = Optics {
+            scene: SceneFocus::Travel(1.5),
+            ..optics
+        }
+        .defocus(2000., 0., 2000.);
         assert!(!unreachable.reachable);
         assert_eq!(unreachable.units, -1000.);
     }
@@ -485,7 +500,15 @@ mod tests {
 
     /// Rows of vertical bars: `period` samples per bar, alternating 0 and 1000.
     fn bars(width: usize, height: usize, period: usize) -> Vec<f64> {
-        (0..width * height).map(|i| if (i % width) / period % 2 == 0 { 0. } else { 1000. }).collect()
+        (0..width * height)
+            .map(|i| {
+                if ((i % width) / period).is_multiple_of(2) {
+                    0.
+                } else {
+                    1000.
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -493,7 +516,9 @@ mod tests {
         let (w, h) = (512, 8);
         let levels = bars(w, h, 32);
         let total = |diameter: f64, band: usize| -> f64 {
-            contrast_grid(&levels, w, h, 8, 2, &[1, 2, 4], diameter)[band].iter().sum()
+            contrast_grid(&levels, w, h, 8, 2, &[1, 2, 4], diameter)[band]
+                .iter()
+                .sum()
         };
         // In focus: every edge gives `step * s / 2` on each side, so the bands are in ratio 1:2:4.
         let sharp = [total(0., 0), total(0., 1), total(0., 2)];
@@ -504,7 +529,10 @@ mod tests {
         for diameter in [0.25, 1., 1.5, 2., 3., 4.5, 6., 9., 14., 22.] {
             let now = [total(diameter, 0), total(diameter, 1), total(diameter, 2)];
             for band in 0..3 {
-                assert!(now[band] <= previous[band] + 1e-6, "band {band} at {diameter}");
+                assert!(
+                    now[band] <= previous[band] + 1e-6,
+                    "band {band} at {diameter}"
+                );
             }
             previous = now;
         }
@@ -512,7 +540,12 @@ mod tests {
         assert!(total(22., 2) < 0.4 * sharp[2]);
         // A flat picture has no contrast at any focus.
         let flat = vec![500.; w * h];
-        assert!(contrast_grid(&flat, w, h, 8, 2, &[1, 2, 4], 0.).iter().flatten().all(|v| *v == 0.));
+        assert!(
+            contrast_grid(&flat, w, h, 8, 2, &[1, 2, 4], 0.)
+                .iter()
+                .flatten()
+                .all(|v| *v == 0.)
+        );
     }
 
     #[test]
@@ -521,11 +554,17 @@ mod tests {
         for diameter in [0.01, 0.5, 1., 2.5, 7., 40., 123.4] {
             let kernel = defocus_kernel(diameter);
             let reach = kernel.len() / 2;
-            assert_eq!(kernel.len(), 2 * (((diameter / 2.) as f64).ceil() as usize + 1) + 1);
+            assert_eq!(kernel.len(), 2 * ((diameter / 2.).ceil() as usize + 1) + 1);
             assert!((kernel.iter().sum::<f64>() - 1.).abs() < 1e-9, "{diameter}");
             for k in 0..reach {
-                assert!((kernel[k] - kernel[2 * reach - k]).abs() < 1e-9, "{diameter} symmetric");
-                assert!(kernel[k] >= -1e-12 && kernel[k] <= kernel[k + 1] + 1e-12, "{diameter} rises to the centre");
+                assert!(
+                    (kernel[k] - kernel[2 * reach - k]).abs() < 1e-9,
+                    "{diameter} symmetric"
+                );
+                assert!(
+                    kernel[k] >= -1e-12 && kernel[k] <= kernel[k + 1] + 1e-12,
+                    "{diameter} rises to the centre"
+                );
             }
         }
         // A wide disc spreads a sample as the chord lengths of the circle: the centre weight is
@@ -539,7 +578,9 @@ mod tests {
         // A sweep through focus in steps far below one sample of blur: the fine band has one
         // strict maximum at focus, with no flat top and no second bump in any cell.
         let (w, h) = (256, 2);
-        let levels: Vec<f64> = (0..w * h).map(|i| if i % w < 128 { 0. } else { 1000. }).collect();
+        let levels: Vec<f64> = (0..w * h)
+            .map(|i| if i % w < 128 { 0. } else { 1000. })
+            .collect();
         let cells = |diameter: f64| contrast_grid(&levels, w, h, 8, 1, &[1, 2, 4, 8], diameter);
         let sharp = cells(0.)[0][4];
         let mut previous = sharp;
@@ -550,9 +591,9 @@ mod tests {
         }
         // The blurred edge stays inside its blur circle: a cell further away sees nothing.
         let far = cells(20.);
-        for band in 0..4 {
-            assert_eq!(far[band][1], 0., "band {band}");
-            assert!(far[band][4] > 0. || far[band][3] > 0., "band {band}");
+        for (band, values) in far.iter().enumerate() {
+            assert_eq!(values[1], 0., "band {band}");
+            assert!(values[4] > 0. || values[3] > 0., "band {band}");
         }
     }
 
@@ -572,7 +613,9 @@ mod tests {
     fn contrast_lands_in_the_cell_of_the_edge() {
         let (w, h) = (64, 4);
         // One edge at x = 40: cells are 16 wide, so only column 2 of each row sees it.
-        let levels: Vec<f64> = (0..w * h).map(|i| if i % w < 40 { 0. } else { 800. }).collect();
+        let levels: Vec<f64> = (0..w * h)
+            .map(|i| if i % w < 40 { 0. } else { 800. })
+            .collect();
         let grid = &contrast_grid(&levels, w, h, 4, 2, &[1], 0.)[0];
         assert_eq!(grid.len(), 8);
         for (cell, value) in grid.iter().enumerate() {

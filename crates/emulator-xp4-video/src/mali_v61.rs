@@ -60,11 +60,15 @@
 //! owes a picture. A bitstream with flags bit 0 (end of stream) owes one only
 //! if the session owed none yet. 1004 returns the held frames with flags 0,
 //! then 2008 OUT_FLUSHED. After that flush, an owed picture goes to the next
-//! held frame `picture_ticks` later. The frame is filled with 0x80 (luma
-//! rows x stride at +0x1c, and half as many chroma rows at +0x20 unless the
-//! format is the one-plane 0x121), then returned with flags 4 and 2006. The
-//! driver only takes a frame whose +0x10 is not 0, once its state reached 3.
-//! A JOB starts the session over. No H.264 is decoded.
+//! held frame `picture_ticks` later. The frame is filled with a neutral grey
+//! (luma rows x stride at +0x1c, and half as many chroma rows at +0x20 unless
+//! the format is the one-plane 0x121), then returned with flags 4 and 2006:
+//! 0x80 bytes for the 8-bit two-plane 0x201, `Y0L2_GREY` blocks for the
+//! 10-bit 0x121. 0x80 bytes read as Y0L2 are no grey: Y 128 and Cb, Cr 32 of
+//! 1023, which the 5.11 player's playback resize (RESZ source format 3, the
+//! frame's Y0L2) turns into a flat green picture. The driver only takes a
+//! frame whose +0x10 is not 0, once its state reached 3. A JOB starts the
+//! session over. No H.264 is decoded.
 //!
 //! With both options, each session follows its first buffer: encoding sends
 //! frames on page 2, decoding sends bitstreams there.
@@ -88,6 +92,11 @@ pub struct Options {
     /// Encode each frame as a flat grey H.264 IDR picture.
     #[serde(default)]
     pub h264: Option<H264>,
+    /// Encode each frame as a stand-in H.265 picture: a fixed IDR slice NAL
+    /// with a fixed VPS, SPS and PPS in the header buffers. The bytes are not
+    /// a decodable stream. Mutually exclusive with `h264`.
+    #[serde(default)]
+    pub h265: bool,
     /// Answer the decode (playback) sequence with flat grey pictures.
     #[serde(default)]
     pub decode: bool,
@@ -139,6 +148,10 @@ const STOPPED: u32 = 0;
 const PICTURE: u32 = 4;
 /// Frame format of the one-plane frames (chroma address 0).
 const ONE_PLANE: u32 = 0x121;
+/// Neutral grey of a one-plane frame: one Y0L2 block (2 x 2 pixels, one
+/// little-endian 64-bit word) whose four luma samples, Cb and Cr are all 512
+/// of 1023, at the bit positions of `fujimod_emulator_xpp::development::Y0L2`.
+const Y0L2_GREY: [u8; 8] = [0x00, 0x02, 0x08, 0x20, 0x00, 0x02, 0x08, 0x20];
 /// Largest grey fill of one frame plane, in bytes.
 const FILL_MAX: u64 = 64 << 20;
 /// Default `picture_ticks`: 10 ms at 54 MHz. The 5.11 player drops a decoded
@@ -255,7 +268,21 @@ pub struct MaliV61 {
     options: Options,
     state: State,
     /// SPS, PPS and the two IDR pictures (idr_pic_id 0 and 1), start codes included.
-    nals: Option<[Vec<u8>; 4]>,
+    nals: Option<Nals>,
+}
+
+/// The NAL units the encode path hands out: one per header buffer, in order,
+/// and two alternating pictures.
+struct Nals {
+    headers: Vec<Vec<u8>>,
+    pictures: [Vec<u8>; 2],
+}
+
+/// Which NAL `output` writes.
+#[derive(Clone, Copy)]
+enum Unit {
+    Header(usize),
+    Picture(usize),
 }
 
 impl MaliV61 {
@@ -267,20 +294,31 @@ impl MaliV61 {
             || o.queues + PAGES * 0x1000 > 1 << 32
             || !(32..512).contains(&o.irq)
             || o.ticks == 0
+            || (o.h265 && o.h264.is_some())
             || o.h264.as_ref().is_some_and(|h| {
                 h.width == 0 || h.height == 0 || h.width > 8192 || h.height > 8192 || h.level == 0
             })
         {
             return Err("Invalid XP4 Mali-V61 options".into());
         }
-        let nals = o.h264.as_ref().map(|h| {
-            [
-                sps(h.width, h.height, h.level),
-                pps(),
-                idr(h.width, h.height, 0),
-                idr(h.width, h.height, 1),
-            ]
-        });
+        let nals = if o.h265 {
+            Some(Nals {
+                headers: vec![
+                    h265_nal(32, &[0x0c, 0x01, 0xff, 0xff]),
+                    h265_nal(33, &[0x01, 0x01, 0x60, 0x00, 0x00, 0x03]),
+                    h265_nal(34, &[0xc1, 0x72, 0xb4]),
+                ],
+                pictures: [
+                    h265_nal(19, &[0xaf, 0x00, 0x80, 0x00]),
+                    h265_nal(19, &[0xaf, 0x01, 0x80, 0x00]),
+                ],
+            })
+        } else {
+            o.h264.as_ref().map(|h| Nals {
+                headers: vec![sps(h.width, h.height, h.level), pps()],
+                pictures: [idr(h.width, h.height, 0), idr(h.width, h.height, 1)],
+            })
+        };
         Ok(Self {
             options,
             state: State::default(),
@@ -474,14 +512,20 @@ impl MaliV61 {
         cx: &mut Cx<'_>,
         lsid: u32,
         mut buffer: Vec<u32>,
-        nal: usize,
+        nal: Unit,
         tag: (u32, u32),
         flags: u32,
     ) -> Result<(), String> {
         let Some(nals) = self.nals.as_ref() else {
             return Ok(());
         };
-        let bytes = nals[nal].clone();
+        let bytes = match nal {
+            Unit::Header(k) => match nals.headers.get(k) {
+                Some(bytes) => bytes.clone(),
+                None => return Ok(()),
+            },
+            Unit::Picture(k) => nals.pictures[k & 1].clone(),
+        };
         let alloc = buffer[6] as usize;
         if bytes.len() > alloc {
             return Err(format!(
@@ -498,19 +542,21 @@ impl MaliV61 {
         self.send(cx, lsid, 1, OUTPUT, Vec::new())?;
         self.send(cx, lsid, 5, STREAM, payload)
     }
-    /// Decode: fills a frame with 0x80 and returns it with 2006 OUTPUT.
+    /// Decode: fills a frame with grey and returns it with 2006 OUTPUT.
     /// Payload words: handle 1..2, flags 5, rows 6 (low half), format 7, luma
     /// 8, chroma 9, luma stride 14, chroma stride 15. The 5.11 driver
     /// (0x109a248, 0x109a314) sends either format 0x201 (two planes: chroma
     /// at luma + rows x stride, same stride, half the rows) or format 0x121
-    /// (one plane, stride 4 bytes per pixel, chroma 0). Each byte of 0x80 is a
-    /// neutral grey either way. A one-plane frame is filled over rows x stride.
+    /// (one plane, stride 4 bytes per pixel, chroma 0). A two-plane frame is
+    /// filled with 0x80 bytes, a one-plane frame with `Y0L2_GREY` blocks
+    /// over rows x stride.
     fn picture(&mut self, cx: &mut Cx<'_>, lsid: u32, mut frame: Vec<u32>) -> Result<(), String> {
         let rows = u64::from(frame[6] & 0xffff);
-        let chroma = if frame[7] & 0xffff == ONE_PLANE {
-            0
+        let one_plane = frame[7] & 0xffff == ONE_PLANE;
+        let (chroma, grey): (u32, &[u8]) = if one_plane {
+            (0, &Y0L2_GREY)
         } else {
-            frame[9]
+            (frame[9], &[0x80])
         };
         let planes = [(frame[8], frame[14], rows), (chroma, frame[15], rows / 2)];
         for (va, stride, n) in planes {
@@ -524,7 +570,8 @@ impl MaliV61 {
                 ));
                 continue;
             }
-            if let Err(e) = self.write_va(cx, lsid, va.into(), &vec![0x80; bytes as usize]) {
+            let fill: Vec<u8> = grey.iter().copied().cycle().take(bytes as usize).collect();
+            if let Err(e) = self.write_va(cx, lsid, va.into(), &fill) {
                 cx.log(&format!("xp4-mali-v61: frame plane not filled: {e}"));
             }
         }
@@ -747,17 +794,18 @@ impl MaliV61 {
             if !self.state.headers_sent {
                 self.state.headers_sent = true;
                 let headers = std::mem::take(&mut self.state.headers);
-                if headers.len() < 2 {
+                let wanted = self.nals.as_ref().map_or(0, |n| n.headers.len());
+                if headers.len() < wanted {
                     cx.log(&format!(
-                        "xp4-mali-v61: {} header buffer(s), PPS not returned",
+                        "xp4-mali-v61: {} header buffer(s) of {wanted}",
                         headers.len()
                     ));
                 }
-                for (k, h) in headers.into_iter().take(2).enumerate() {
-                    self.output(cx, lsid, h, k, tag, 0x80)?;
+                for (k, h) in headers.into_iter().take(wanted).enumerate() {
+                    self.output(cx, lsid, h, Unit::Header(k), tag, 0x80)?;
                 }
             }
-            let nal = 2 + (self.state.encoded & 1) as usize;
+            let nal = Unit::Picture((self.state.encoded & 1) as usize);
             self.output(cx, lsid, stream, nal, tag, 0x11)?;
             self.state.encoded += 1;
             self.send(cx, lsid, 1, INPUT, Vec::new())?;
@@ -937,6 +985,14 @@ fn nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
         out.push(b);
         zeros = if b == 0 { zeros + 1 } else { 0 };
     }
+    out
+}
+
+/// A stand-in H.265 NAL unit: start code, two-byte header (`kind` is
+/// nal_unit_type, layer 0, temporal id 0) and `payload` as is.
+fn h265_nal(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 1, kind << 1, 1];
+    out.extend_from_slice(payload);
     out
 }
 
@@ -1161,6 +1217,7 @@ mod tests {
             ticks: 10,
             queues: QUEUES,
             h264: None,
+            h265: false,
             decode: false,
             picture_ticks: 0,
             go_state_change: false,
@@ -1455,6 +1512,60 @@ mod tests {
         let back: Vec<u32> = std::iter::once(FRAME | (0x48 << 16)).chain(frame).collect();
         assert_eq!(drain(&mut h, 3), [back]);
         assert_eq!(v.state.encoded, 1);
+    }
+
+    #[test]
+    fn an_h265_frame_comes_back_with_three_headers_and_a_slice() {
+        let mut h = host();
+        let mut v = MaliV61::new(Options {
+            h265: true,
+            ..options()
+        })
+        .unwrap();
+        open(&mut v, &mut h);
+        for k in 0..3u32 {
+            let va = HEADER_VA as u32 + 0x40 * k;
+            post(
+                &mut h,
+                4,
+                STREAM,
+                &[0x4b0d_a000 + k, 0, 0, 0, 0, 0x1000, 0, 0, va, 0],
+            );
+        }
+        ring(&mut v, &mut h);
+        assert!(drain(&mut h, 1).is_empty());
+        let mut frame = vec![0u32; 0x48 / 4];
+        (frame[0], frame[2]) = (9, 9);
+        post(&mut h, 2, FRAME, &frame);
+        post(
+            &mut h,
+            4,
+            STREAM,
+            &[9, 0, 0, 0, 0, 0x3000, 0, 0, STREAM_VA as u32, 0],
+        );
+        ring(&mut v, &mut h);
+        assert_eq!(codes(&mut h), [OUTPUT, OUTPUT, OUTPUT, OUTPUT, INPUT]);
+        let out = drain(&mut h, 5);
+        assert_eq!(out.len(), 4);
+        // VPS, SPS and PPS (nal_unit_type 32, 33, 34), then an IDR slice (19).
+        for (k, kind) in [(0usize, 32u8), (1, 33), (2, 34)] {
+            assert_eq!(out[k][5], 0x80);
+            let nal = h
+                .bytes(BUFFER_PAGES + 0x40 * k as u64, out[k][8] as usize)
+                .unwrap();
+            assert_eq!(&nal[..6], &[0, 0, 0, 1, kind << 1, 1]);
+        }
+        assert_eq!(out[3][5], 0x11);
+        let slice = h.bytes(BUFFER_PAGES + 0x1000, out[3][8] as usize).unwrap();
+        assert_eq!(&slice[..6], &[0, 0, 0, 1, 19 << 1, 1]);
+        assert_eq!(v.state.encoded, 1);
+        assert!(
+            MaliV61::new(Options {
+                h265: true,
+                ..h264()
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1759,24 +1870,21 @@ mod tests {
             (v.state.owed, v.state.decoded, v.state.picture_at),
             (1, 2, None)
         );
-        assert!(
-            h.bytes(BUFFER_PAGES + 0x1000, 0x400)
+        // Each one-plane frame holds neutral Y0L2 blocks, its rows x stride only.
+        let grey = |at: u64| {
+            h.bytes(at, 0x400)
                 .unwrap()
-                .iter()
-                .all(|&b| b == 0x80)
-        );
+                .chunks(8)
+                .all(|block| block == Y0L2_GREY)
+        };
+        assert!(grey(BUFFER_PAGES + 0x1000));
         assert!(
             h.bytes(BUFFER_PAGES + 0x1400, 0x400)
                 .unwrap()
                 .iter()
                 .all(|&b| b == 0)
         );
-        assert!(
-            h.bytes(BUFFER_PAGES + 0x1800, 0x400)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0x80)
-        );
+        assert!(grey(BUFFER_PAGES + 0x1800));
         // The driver shows the first one and gives it back: the third picture.
         post(&mut h, 4, FRAME, &frame(9, STREAM_VA));
         ring(&mut v, &mut h);

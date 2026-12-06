@@ -23,6 +23,61 @@ pub struct Output {
     /// Registers holding the x and y words of a focus statistics window
     /// ([`crate::statistics::FocusWindow`]); `None` measures the full-frame grid.
     pub window: Option<(u64, u64)>,
+    /// An optical-black sum table instead of `planes` (see [`Black`]).
+    pub black: Option<Black>,
+}
+/// Where a field of an optical-black region is programmed: register offset, shift, mask.
+pub type Field = (u64, u32, u32);
+/// One optical-black statistics output of a still frame: per area, the sum of the pixels of
+/// each of the eight colour positions, as a 64-bit little-endian value, positions without
+/// pixels left out (GFX100RF 1.13 readers 0x318a060, 0x318a5b0 and 0x318a860; they divide by
+/// the pixel count of 0x3189c30 and log the result as "[OFFSET] COL").
+///
+/// The colour position of a pixel is `2 * (column % 4) + (line % 2)` (the firmware's own two
+/// tables, 00 02 04 06.. for even lines and 01 03 05 07.. for odd ones). The model has no
+/// optical-black pixels in its sensor frame, so every pixel counts as the pedestal
+/// ([`fujimod_emulator_imaging::xtrans::BLACK`]): the sums are functional, not measured from
+/// the frame.
+#[derive(Clone, Copy)]
+pub struct Black {
+    /// First column, width minus one and height minus one of an area.
+    pub x: Field,
+    pub width: Field,
+    pub height: Field,
+    /// Areas in the table (1 or 16) and, for areas side by side, the register holding the
+    /// columns between two areas; without it every area has the first one's columns.
+    pub areas: usize,
+    pub gap: Option<u64>,
+    /// Line pairs the hardware leaves out of each area. The firmware subtracts 8 for the
+    /// outputs of +0x448..+0x470 while its flags at +0x168 / +0x16c of the statistics
+    /// description are 1 (0x3189bc4); the register behind those flags is not decoded.
+    pub trim_pairs: u32,
+}
+impl Black {
+    fn table(&self, r: &dyn Fn(u64) -> u32) -> Vec<u8> {
+        let field = |(register, shift, mask): Field| (r(register) >> shift) & mask;
+        let (x, width, height) = (field(self.x), field(self.width) + 1, field(self.height) + 1);
+        let pairs = u64::from((height / 2).saturating_sub(self.trim_pairs));
+        let step = self.gap.map_or(0, |gap| r(gap) + width);
+        let mut bytes = vec![0; self.areas * 0x40];
+        for area in 0..self.areas {
+            let first = x + step * area as u32;
+            let mut columns = [0u64; 4];
+            for column in first..first + width {
+                columns[(column % 4) as usize] += 1;
+            }
+            let mut at = area * 0x40;
+            for position in 0..8 {
+                let count = columns[position / 2] * pairs;
+                if count != 0 {
+                    let sum = count * u64::from(fujimod_emulator_imaging::xtrans::BLACK);
+                    bytes[at..at + 8].copy_from_slice(&sum.to_le_bytes());
+                    at += 8;
+                }
+            }
+        }
+        bytes
+    }
 }
 #[derive(Clone)]
 pub struct Wiring {
@@ -39,6 +94,36 @@ pub struct Wiring {
     pub reset_ticks: u64,
     /// None receives frame edges from an explicitly connected upstream model.
     pub period_ticks: Option<u64>,
+}
+/// Optical-black statistics blocks the buffer writes at every frame (opt-in,
+/// [`InputBuffer::with_optical_black`]): for each block whose destination is set, four
+/// little-endian u64 sums (one per colour site) of `level` over the block's window.
+///
+/// X-T4 2.12 measures the sensor's black from three such blocks (statistics ids 0x10..0x12,
+/// read by 0x2282968 for 0x22855b8): block i's window is width - 1 and height - 1 in the low
+/// halves of 0x1ac + 8i and 0x1b0 + 8i, its destination 0x274 + 8i (bits 1..0 of
+/// 0x278 + 8i above it). The still read-out's black level (0x20c8078 through 0x20c5f84)
+/// follows the blocks' mean, at about a quarter of the level per sample less one: 512 gives
+/// the 127 live view uses. With no blocks written the still black comes out as 0xffff, which
+/// clears every colour statistic of the capture (live view falls back to 127).
+#[derive(Clone, Copy, Debug)]
+pub struct OpticalBlack {
+    /// Register of the first block's window width less one (low half).
+    pub width: u64,
+    /// Register of the first block's window height less one (low half).
+    pub height: u64,
+    /// Register of the first block's destination (low word).
+    pub low: u64,
+    /// Register of the first block's destination high bits.
+    pub high: u64,
+    /// Mask of the high register's destination bits.
+    pub high_mask: u32,
+    /// Offset from one block's registers to the next's.
+    pub stride: u64,
+    /// Number of blocks.
+    pub blocks: u64,
+    /// The level each sample sums.
+    pub level: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -64,6 +149,8 @@ pub struct InputBuffer {
     retain_window: bool,
     /// The sensor whose frames a free-running clock (`Wiring::period_ticks`) follows.
     frame_clock: Option<crate::sensor::Sensor>,
+    /// Optical-black statistics blocks ([`InputBuffer::with_optical_black`]).
+    optical_black: Option<Box<OpticalBlack>>,
 }
 impl InputBuffer {
     /// Let every aligned word of the 4 KiB window beyond the wired register map read back its
@@ -79,11 +166,20 @@ impl InputBuffer {
         self.frame_clock = Some(sensor);
         self
     }
+    /// Write optical-black statistics blocks at every frame (see [`OpticalBlack`]).
+    pub fn with_optical_black(mut self, blocks: OpticalBlack) -> Self {
+        self.optical_black = Some(Box::new(blocks));
+        self
+    }
     fn retains(&self, o: u64, n: u8) -> bool {
         self.retain_window && n == 4 && o & 3 == 0 && o < 0x1000 && o > self.wiring.write_limit
     }
     pub fn set_statistics(&mut self, statistics: Statistics) {
         self.statistics = Some(statistics);
+    }
+    /// The statistics source this buffer completes frames into.
+    pub fn statistics(&self) -> Option<&Statistics> {
+        self.statistics.as_ref()
     }
     pub fn new(wiring: Wiring, statistics: Option<Statistics>) -> Result<Self, String> {
         if wiring.base & 0xfff != 0
@@ -105,6 +201,7 @@ impl InputBuffer {
             statistics,
             retain_window: false,
             frame_clock: None,
+            optical_black: None,
         })
     }
     fn irq(&self, s: &State, cx: &mut Cx<'_>) {
@@ -127,6 +224,8 @@ impl InputBuffer {
                     | (u64::from(s.r(output.high) & output.high_mask) << 32);
                 if address == 0 {
                     pending &= !(output.bit << (output.enable_word * 16));
+                } else if let Some(black) = &output.black {
+                    cx.ram_write(address, &black.table(&|register| s.r(register)))?;
                 } else {
                     self.statistics
                         .as_ref()
@@ -142,6 +241,23 @@ impl InputBuffer {
                             }),
                         )?;
                 }
+            }
+        }
+        if let Some(ob) = self.optical_black.as_deref() {
+            let statistics = self
+                .statistics
+                .as_ref()
+                .ok_or("input-buffer optical black has no statistics source")?;
+            for i in 0..ob.blocks {
+                let at = |register: u64| s.r(register + ob.stride * i);
+                let address = u64::from(at(ob.low)) | (u64::from(at(ob.high) & ob.high_mask) << 32);
+                if address == 0 {
+                    continue;
+                }
+                let samples = (u64::from(at(ob.width) & 0xffff) + 1)
+                    * (u64::from(at(ob.height) & 0xffff) + 1);
+                let sum = (ob.level * samples).to_le_bytes();
+                statistics.write_raw(cx, address, &sum.repeat(4))?;
             }
         }
         let pending = s.r(self.wiring.status) | pending;
@@ -166,6 +282,9 @@ impl InputBuffer {
     }
 }
 impl Device for InputBuffer {
+    fn future_deadline_is_stable(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "imaging-input-buffer"
     }
@@ -321,6 +440,75 @@ impl Device for InputBuffer {
 mod tests {
     use super::*;
     use fujimod_emulator_devices::test_host::recording::RecordingHost;
+    /// Each optical-black block with a destination gets four sums of the level over its
+    /// window at every frame; a block without one is skipped.
+    #[test]
+    fn frames_write_optical_black_blocks() {
+        let statistics = Statistics::new(0x100000, 0x7000).unwrap();
+        let mut input = InputBuffer::new(
+            Wiring {
+                base: 0x200000,
+                irq: 106,
+                status: 12,
+                irq_control: 0x2e4,
+                ready: 0x2e8,
+                max_offset: 0x2e8,
+                write_limit: 0x2e4,
+                enables: [0x100, 0],
+                causes: [0x100, 0],
+                outputs: vec![],
+                reset_ticks: 8,
+                period_ticks: None,
+            },
+            Some(statistics.clone()),
+        )
+        .unwrap()
+        .with_optical_black(OpticalBlack {
+            width: 0x1ac,
+            height: 0x1b0,
+            low: 0x274,
+            high: 0x278,
+            high_mask: 3,
+            stride: 8,
+            blocks: 3,
+            level: 512,
+        });
+        let mut host = RecordingHost {
+            now: 10,
+            ..Default::default()
+        };
+        input.write(&mut Cx::new(&mut host, 0, 0, 0), 0x200000, 4, 0);
+        host.now = 18;
+        input.event(&mut Cx::new(&mut host, 0, 0, 0), 1);
+        for (offset, value) in [
+            (4, 0x1000100),
+            (0x1ac, 3),
+            (0x1b0, 1),
+            (0x274, 0x101000),
+            (0x1bc, 0x10007),
+            (0x1c0, 0),
+            (0x284, 0x102000),
+        ] {
+            input.write(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                0x200000 + offset,
+                4,
+                value,
+            );
+        }
+        input.frame(&mut Cx::new(&mut host, 0, 0, 0)).unwrap();
+        let read = |host: &mut RecordingHost, address| {
+            statistics
+                .clone()
+                .read(&mut Cx::new(host, 0, 0, 0), address, 4)
+        };
+        for site in 0..4 {
+            assert_eq!(read(&mut host, 0x101000 + 8 * site), 512 * 8);
+            assert_eq!(read(&mut host, 0x101004 + 8 * site), 0);
+            assert_eq!(read(&mut host, 0x102000 + 8 * site), 512 * 8);
+        }
+        assert_eq!(read(&mut host, 0x101020), 0);
+    }
     #[test]
     fn upstream_edges_dma_and_w1c_are_independent_of_program_and_early_service() {
         fn experiment(cpu: usize, pc: u64) -> Value {
@@ -347,6 +535,7 @@ mod tests {
                         rows: 16,
                         planes: Planes::Rgb,
                         window: None,
+                        black: None,
                     }],
                     reset_ticks: 8,
                     period_ticks: None,

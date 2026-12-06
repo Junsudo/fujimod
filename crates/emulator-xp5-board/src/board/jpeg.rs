@@ -2,13 +2,14 @@
 //! X-Processor blocks under their wide register contracts
 //! (`fujimod_emulator_ip::jpeg`).
 //!
-//! With `XT5_SCENE` set, every packed 4:2:2 run encodes the host scene
+//! When the board shows a picture (its host scene, the camera's `picture`),
+//! every packed 4:2:2 run encodes it
 //! (`fujimod_emulator_imaging::frame::host_still_422`) at its programmed size,
 //! written into the programmed source window first. This is a functional
 //! shortcut: sensor readout and the develop blocks (PPFP, IIFP, RIFP, RESZ,
 //! RZL2, MIX, RTCH) are completion stubs that write no pixels, so without it
-//! the JPEG source buffer stays zero. The scene is a host input outside the
-//! run definition and the checkpoint. With `XT5_STILL_PATH=real` RIFP, RESZ
+//! the JPEG source buffer stays zero. The picture is a host input outside the
+//! checkpoint. With `XT5_STILL_PATH=real` RIFP, RESZ
 //! and RZL2 are modelled and the shortcut supplies no encode.
 use fujimod_emulator_devices::graph::{DeviceGraph, DeviceWindow};
 use fujimod_emulator_ip::jpeg::{Decoder, Encoder, Registers, WINDOW};
@@ -42,7 +43,12 @@ pub fn register_decoder(bus: &mut DeviceGraph, window: &DeviceWindow) -> Result<
     bus.register(
         window.base,
         window.size,
-        Box::new(Decoder::wide("xp5-jpeg-decoder", window.base, irq, run_ticks)?),
+        Box::new(Decoder::wide(
+            "xp5-jpeg-decoder",
+            window.base,
+            irq,
+            run_ticks,
+        )?),
     )?;
     Ok(())
 }
@@ -52,14 +58,16 @@ pub fn register(bus: &mut DeviceGraph, window: &DeviceWindow) -> Result<(), Stri
     bus.register(
         window.base,
         window.size,
-        Box::new(Encoder::new(
-            "xp5-jpeg-encoder",
-            window.base,
-            irq,
-            run_ticks,
-            Registers::Wide,
-        )?
-        .with_scene(fujimod_emulator_imaging::frame::host_still_422)),
+        Box::new(
+            Encoder::new(
+                "xp5-jpeg-encoder",
+                window.base,
+                irq,
+                run_ticks,
+                Registers::Wide,
+            )?
+            .with_scene(fujimod_emulator_imaging::frame::host_still_422),
+        ),
     )?;
     Ok(())
 }
@@ -70,18 +78,9 @@ mod tests {
     /// and the board refuses options it does not know.
     #[test]
     fn the_xt5_decoder_window_opens() {
-        use fujimod_emulator_devices::graph::{DeviceGraph, DeviceWindow};
-        #[derive(serde::Deserialize)]
-        struct Fragment {
-            device: Vec<DeviceWindow>,
-        }
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../catalog/firmware/xt5/4.31/xp5-boot/manifest.d/58-playback.toml"
-        );
-        let fragment: Fragment = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let window = fragment
-            .device
+        use fujimod_emulator_devices::graph::DeviceGraph;
+        let windows = crate::boot::xt5_windows(&["jpeg-decoder"]);
+        let window = windows
             .iter()
             .find(|window| window.kind == "jpeg-decoder")
             .expect("a jpeg-decoder window");
@@ -91,7 +90,9 @@ mod tests {
         assert!(graph.at(0xffd1_1000).is_ok());
         let mut extra = window.clone();
         extra.base = 0xffd1_2000;
-        extra.options.insert("format".into(), toml::Value::Integer(1));
+        extra
+            .options
+            .insert("format".into(), toml::Value::Integer(1));
         assert!(super::register_decoder(&mut DeviceGraph::new(), &extra).is_err());
     }
 
@@ -106,7 +107,7 @@ mod tests {
     const STREAM_AT: u64 = RAM + 0x8_0000;
     const PITCH_PIXELS: usize = 288;
 
-    fn bars(width: usize, height: usize) -> Option<Vec<u8>> {
+    fn bars(_: &Cx<'_>, width: usize, height: usize) -> Option<Vec<u8>> {
         render_422(&Scene::Bars, width, height)
     }
     fn write(e: &mut Encoder, h: &mut RecordingHost, offset: u64, value: u32) {
@@ -174,8 +175,13 @@ mod tests {
         assert!(left[0] + 100 < right[0], "{left:?} {right:?}");
         assert!(left[1].abs_diff(128) <= 6 && right[2].abs_diff(128) <= 6);
         // The scene sits in the programmed window of the source buffer.
-        let line = h.bytes(SOURCE_AT + ((8 * PITCH_PIXELS + 16) * 2) as u64, width * 2).unwrap();
-        assert_eq!(line, bars(width, height).unwrap()[..width * 2]);
+        let line = h
+            .bytes(SOURCE_AT + ((8 * PITCH_PIXELS + 16) * 2) as u64, width * 2)
+            .unwrap();
+        assert_eq!(
+            line,
+            render_422(&Scene::Bars, width, height).unwrap()[..width * 2]
+        );
         assert!(h.bytes(SOURCE_AT, 32).unwrap().iter().all(|&b| b == 0));
     }
 }

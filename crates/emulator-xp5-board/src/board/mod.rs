@@ -1,18 +1,16 @@
 //! Pure XP5 device construction. Firmware transport, CPU execution and host
 //! output publication are supplied by the application, outside these models.
 use fujimod_emulator_devices::graph::{DeviceGraph, DeviceWindow};
-use fujimod_emulator_xp5_io::{
-    adc, connection_status, discarded_read, gates, gpio, mailbox, memory_configuration,
-    reset_handshake, timer, write_only_registers,
-};
 use fujimod_emulator_xp5_display::{display, panel_clock, panel_serial};
-use fujimod_emulator_xp5_storage::{
-    flash_storage,
-    flash_storage_controller,
-    flash_storage_dma,
-    nand_controller,
-};
 use fujimod_emulator_xp5_imaging::serial_sink;
+use fujimod_emulator_xp5_io::{
+    adc, connection_status, discarded_read, gates, gpio, hdmi_transmitter, mailbox,
+    memory_configuration, register_input, reset_handshake, sd_controller_wrapper, timer,
+    write_only_registers,
+};
+use fujimod_emulator_xp5_storage::{
+    flash_storage, flash_storage_controller, flash_storage_dma, nand_controller,
+};
 use std::collections::BTreeMap;
 pub mod audio;
 pub mod clocks;
@@ -23,8 +21,8 @@ pub mod imaging;
 pub mod jpeg;
 pub mod lz;
 pub mod renderer;
-pub mod serial;
 pub mod sd;
+pub mod serial;
 pub mod uart;
 pub mod usb;
 
@@ -35,7 +33,11 @@ pub struct Companion {
 pub struct Resources {
     pub sd: BTreeMap<u64, sd::Media>,
     /// The power-controller register that counts a command dial's detents.
-    pub counting_dial: Option<u8>,
+    /// Counting command dial: register, and whether the front dial counts in
+    /// bits 7..4 of the same register (the rear in bits 3..0).
+    pub counting_dial: Option<(u8, bool)>,
+    /// External ADC levels supplied by the registered sequencer.
+    pub adc_samples: Option<fujimod_emulator_devices::parts::analog::Samples>,
     pub pins: fujimod_emulator_devices::xp5::pins::SharedPins,
     pub clocks: fujimod_emulator_devices::xp5::panel_clocks::Clocks,
     pub companion: Option<Companion>,
@@ -54,27 +56,118 @@ fn register_with_resources(
     let clocks = &resources.clocks;
     let companion = resources.companion.as_ref().map(|c| c.pins.companion);
     match window.kind.as_str() {
-        "unmodeled-bus-drain" => {
-            if !window.options.is_empty() { return Err("unmodeled bus drain takes no options".into()); }
-            bus.register(window.base, window.size, Box::new(UnmodeledBusDrain))?;
+        "register-input" => {
+            if window.size != 4
+                || window.options.len() != 1
+                || !window.options.contains_key("value")
+            {
+                return Err("register-input requires a 4-byte window and only value".into());
+            }
+            let value = window
+                .options
+                .get("value")
+                .and_then(toml::Value::as_integer)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("register-input requires an unsigned 32-bit value")?;
+            bus.register(
+                window.base,
+                window.size,
+                Box::new(register_input::RegisterInput::new(
+                    window.base,
+                    window.size,
+                    value,
+                )?),
+            )?;
         }
         "sd-interface" => {
-            if window.size != 8 || !window.options.is_empty() {return Err("Invalid SD interface window".into());}
-            bus.register(window.base,window.size,Box::new(fujimod_emulator_xp5_io::sd_interface::Interface::for_slot(window.base, resources.sd.get(&(window.base & !0xfff)).map(|slot| slot.contacts.clone()))?))?;
+            if window.size != 8 || !window.options.is_empty() {
+                return Err("Invalid SD interface window".into());
+            }
+            bus.register(
+                window.base,
+                window.size,
+                Box::new(fujimod_emulator_xp5_io::sd_interface::Interface::for_slot(
+                    window.base,
+                    resources
+                        .sd
+                        .get(&(window.base & !0xfff))
+                        .map(|slot| slot.contacts.clone()),
+                )?),
+            )?;
         }
-        "sdhci" => sd::register(bus, window, &mut resources.sd)?,
+        "sd-controller-wrapper" => {
+            if window.size != 4
+                || window.options.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "initial_word" | "writable_mask" | "write_width" | "readable"
+                    )
+                })
+            {
+                return Err("invalid SD controller wrapper window or options".into());
+            }
+            let integer = |key: &str| -> Result<u32, String> {
+                window
+                    .options
+                    .get(key)
+                    .and_then(toml::Value::as_integer)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| format!("SD controller wrapper requires {key}"))
+            };
+            let write_width = window
+                .options
+                .get("write_width")
+                .and_then(toml::Value::as_integer)
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|width| matches!(width, 2 | 4))
+                .ok_or("SD controller wrapper requires write_width 2 or 4")?;
+            let readable = window
+                .options
+                .get("readable")
+                .and_then(toml::Value::as_bool)
+                .ok_or("SD controller wrapper requires readable")?;
+            bus.register(
+                window.base,
+                window.size,
+                Box::new(sd_controller_wrapper::SdControllerWrapper::new(
+                    window.base,
+                    window.size,
+                    integer("initial_word")?,
+                    integer("writable_mask")?,
+                    write_width,
+                    readable,
+                )?),
+            )?;
+        }
+        "sdhci" => sd::register(bus, window, &mut resources.sd, &resources.pins)?,
         "sdhci-uhs2" => sd::register_uhs2(bus, window, &resources.sd)?,
         "boot-control" => {
             if window.base != 0xff90e000 || window.size != 4 {
                 return Err("invalid boot-control source window".into());
             }
             let inputs: fujimod_emulator_xp5_io::boot_control::Inputs =
-                toml::Value::Table(window.options.clone()).try_into().map_err(|e|format!("boot-control inputs: {e}"))?;
-            bus.register_windows(vec![
-                fujimod_emulator_devices::graph::Mapping { base:0xff90e000,size:4 },
-                fujimod_emulator_devices::graph::Mapping { base:0xff90e400,size:8 },
-                fujimod_emulator_devices::graph::Mapping { base:0xfa140000,size:4 },
-            ],Box::new(fujimod_emulator_xp5_io::boot_control::BootControl::new(inputs)))?;
+                toml::Value::Table(window.options.clone())
+                    .try_into()
+                    .map_err(|e| format!("boot-control inputs: {e}"))?;
+            bus.register_windows(
+                vec![
+                    fujimod_emulator_devices::graph::Mapping {
+                        base: 0xff90e000,
+                        size: 4,
+                    },
+                    fujimod_emulator_devices::graph::Mapping {
+                        base: 0xff90e400,
+                        size: 8,
+                    },
+                    fujimod_emulator_devices::graph::Mapping {
+                        base: 0xfa140000,
+                        size: 4,
+                    },
+                ],
+                Box::new(fujimod_emulator_xp5_io::boot_control::BootControl::new(
+                    inputs,
+                )),
+            )?;
         }
         "interprocessor-mailbox" => {
             if window.base != 0xff90e100 || window.size != 0x24 || !window.options.is_empty() {
@@ -101,7 +194,10 @@ fn register_with_resources(
             bus.register(
                 window.base,
                 window.size,
-                Box::new(discarded_read::DiscardedRead::new(window.base, window.size)?),
+                Box::new(discarded_read::DiscardedRead::new(
+                    window.base,
+                    window.size,
+                )?),
             )?;
         }
         "usb-connection-status" => {
@@ -125,6 +221,88 @@ fn register_with_resources(
         }
         "usb-phy" => {
             bus.register(window.base, window.size, Box::new(usb::phy(window)?))?;
+        }
+        "hdmi-transmitter" => {
+            let number = |key: &str| {
+                window
+                    .options
+                    .get(key)
+                    .and_then(toml::Value::as_integer)
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or_else(|| format!("HDMI transmitter requires {key}"))
+            };
+            if window.options.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "interrupt"
+                        | "hot_plug_base"
+                        | "hot_plug_size"
+                        | "connected_level"
+                        | "sink_connected"
+                        | "clock_block"
+                        | "clock_stall"
+                )
+            }) {
+                return Err("unknown HDMI transmitter option".into());
+            }
+            let interrupt = u32::try_from(number("interrupt")?)
+                .ok()
+                .filter(|line| (32..1020).contains(line))
+                .ok_or("HDMI transmitter requires a shared interrupt")?;
+            let hot_plug = hdmi_transmitter::HotPlug {
+                base: number("hot_plug_base")?,
+                connected_level: match number("connected_level")? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("HDMI hot plug requires connected_level 0 or 1".into()),
+                },
+            };
+            if number("hot_plug_size")? != 4 {
+                return Err("HDMI hot-plug status is one word".into());
+            }
+            let plugged = window
+                .options
+                .get("sink_connected")
+                .map(|value| value.as_bool().ok_or("sink_connected must be a boolean"))
+                .transpose()?;
+            use fujimod_emulator_devices::graph::{ClockGate, Mapping};
+            let mapping = Mapping {
+                base: window.base,
+                size: window.size,
+            };
+            let id = bus.register_windows(
+                vec![
+                    mapping,
+                    Mapping {
+                        base: hot_plug.base,
+                        size: 4,
+                    },
+                ],
+                Box::new(hdmi_transmitter::HdmiTransmitter::new(
+                    window.base,
+                    window.size,
+                    interrupt,
+                    hot_plug,
+                    plugged,
+                )?),
+            )?;
+            match (
+                window.options.get("clock_block"),
+                window.options.get("clock_stall"),
+            ) {
+                (None, None) => {}
+                (Some(toml::Value::String(block)), Some(toml::Value::Boolean(stall))) => {
+                    bus.gate_mmio(
+                        id,
+                        ClockGate {
+                            block: block.clone(),
+                            mapping,
+                            stall: *stall,
+                        },
+                    )?;
+                }
+                _ => return Err("invalid HDMI transmitter clock gate".into()),
+            }
         }
         "hdmi-hot-plug-status" => {
             if window.options.keys().any(|key| key != "connected_level") {
@@ -204,9 +382,7 @@ fn register_with_resources(
             )?;
         }
         "memory-configuration" => {
-            if window.size != 0x1000
-                || window.options.keys().any(|key| key != "commit_ticks")
-            {
+            if window.size != 0x1000 || window.options.keys().any(|key| key != "commit_ticks") {
                 return Err("invalid memory-configuration window or options".into());
             }
             let commit_ticks = window
@@ -230,16 +406,24 @@ fn register_with_resources(
         }
         "bringup-stub" => {
             let options: fujimod_emulator_xp5_io::bringup_stub::Options =
-                toml::Value::Table(window.options.clone()).try_into().map_err(|e| format!("bring-up stub options: {e}"))?;
+                toml::Value::Table(window.options.clone())
+                    .try_into()
+                    .map_err(|e| format!("bring-up stub options: {e}"))?;
             bus.register(
                 window.base,
                 window.size,
-                Box::new(fujimod_emulator_xp5_io::bringup_stub::BringupStub::new(window.base, window.size, options)?),
+                Box::new(fujimod_emulator_xp5_io::bringup_stub::BringupStub::new(
+                    window.base,
+                    window.size,
+                    options,
+                )?),
             )?;
         }
         "completion-stub" => {
             let options: fujimod_emulator_xp5_io::completion_stub::Options =
-                toml::Value::Table(window.options.clone()).try_into().map_err(|e| format!("completion stub options: {e}"))?;
+                toml::Value::Table(window.options.clone())
+                    .try_into()
+                    .map_err(|e| format!("completion stub options: {e}"))?;
             // XP5 board time is in nanoseconds.
             let stub = fujimod_emulator_xp5_io::completion_stub::CompletionStub::new(
                 window.base,
@@ -247,7 +431,9 @@ fn register_with_resources(
                 options,
                 1000,
             )?;
-            if window.base == fujimod_emulator_xp5_imaging::imaging::mix::MIX_BASE && window.size == 0x1000 {
+            if window.base == fujimod_emulator_xp5_imaging::imaging::mix::MIX_BASE
+                && window.size == 0x1000
+            {
                 // MIX 0xffd22000: the same stub that, with XT5_STILL_PATH=real, also writes the
                 // HDR blend and composite (emulator-xp5-imaging imaging_mix.rs). Same device
                 // name and checkpoint, so the manifest and snapshots are unchanged.
@@ -272,52 +458,101 @@ fn register_with_resources(
                 return Err("invalid imaging-fcnv window".into());
             }
             let options: fujimod_emulator_xp5_io::completion_stub::Options =
-                toml::Value::Table(window.options.clone()).try_into().map_err(|e| format!("imaging-fcnv options: {e}"))?;
+                toml::Value::Table(window.options.clone())
+                    .try_into()
+                    .map_err(|e| format!("imaging-fcnv options: {e}"))?;
             let stub = fujimod_emulator_xp5_io::completion_stub::CompletionStub::new(
                 window.base,
                 window.size,
                 options,
                 1000,
             )?;
-            bus.register(window.base, window.size, Box::new(fujimod_emulator_xp5_imaging::imaging::fcnv::Fcnv::new(stub)))?;
+            bus.register(
+                window.base,
+                window.size,
+                Box::new(fujimod_emulator_xp5_imaging::imaging::fcnv::Fcnv::new(stub)),
+            )?;
         }
         "imaging-tnr" => {
-            // TNR 0xffd24000: the completion stub that, with XT5_MOVIE_PATH=real, also copies
-            // the current picture to the encoder input (emulator-xp5-imaging imaging_movie.rs).
+            // TNR 0xffd24000: the completion stub that also writes the engine's output, the
+            // current picture, at each start (emulator-xp5-imaging imaging_movie.rs).
             // Registered here, in manifest order, so the device graph matches snapshots taken
             // when the window was a plain completion stub.
             if window.base != 0xffd24000 || window.size != 0x1000 {
                 return Err("invalid imaging-tnr window".into());
             }
             let options: fujimod_emulator_xp5_io::completion_stub::Options =
-                toml::Value::Table(window.options.clone()).try_into().map_err(|e| format!("imaging-tnr options: {e}"))?;
+                toml::Value::Table(window.options.clone())
+                    .try_into()
+                    .map_err(|e| format!("imaging-tnr options: {e}"))?;
             let stub = fujimod_emulator_xp5_io::completion_stub::CompletionStub::new(
                 window.base,
                 window.size,
                 options,
                 1000,
             )?;
-            let tnr = fujimod_emulator_xp5_imaging::imaging::movie::Tnr::new(stub);
             bus.register(
                 window.base,
                 window.size,
-                Box::new(if fujimod_emulator_imaging::frame::movie_path_real() {
-                    tnr.with_movie_path()
-                } else {
-                    tnr
-                }),
+                Box::new(fujimod_emulator_xp5_imaging::imaging::movie::Tnr::new(stub)),
             )?;
         }
         "write-only-registers" => {
-            let readback = window.options.get("readback").and_then(toml::Value::as_bool) == Some(true);
-            if window.options.len() > usize::from(window.options.contains_key("readback")) {
-                return Err("write-only-registers takes only the readback option".into());
+            if window
+                .options
+                .keys()
+                .any(|option| !matches!(option.as_str(), "width" | "allowed_values" | "readback"))
+            {
+                return Err(
+                    "write-only-registers accepts only width, allowed_values and readback".into(),
+                );
             }
-            let registers = write_only_registers::WriteOnlyRegisters::new(window.base, window.size)?;
+            let readback = window
+                .options
+                .get("readback")
+                .and_then(toml::Value::as_bool)
+                == Some(true);
+            let width = match window.options.get("width") {
+                None => 4,
+                Some(value) => value
+                    .as_integer()
+                    .and_then(|value| u8::try_from(value).ok())
+                    .filter(|width| matches!(width, 2 | 4))
+                    .ok_or("write-only-registers width must be 2 or 4")?,
+            };
+            let allowed_values = match window.options.get("allowed_values") {
+                None => None,
+                Some(value) => {
+                    let values = value
+                        .as_array()
+                        .ok_or("write-only-registers allowed_values must be an array")?
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_integer()
+                                .and_then(|value| u32::try_from(value).ok())
+                                .ok_or(
+                                    "write-only-registers allowed_values must contain u32 values",
+                                )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(values)
+                }
+            };
+            let registers = write_only_registers::WriteOnlyRegisters::new(
+                window.base,
+                window.size,
+                width,
+                allowed_values,
+            )?;
             bus.register(
                 window.base,
                 window.size,
-                Box::new(if readback { registers.with_readback() } else { registers }),
+                Box::new(if readback {
+                    registers.with_readback()
+                } else {
+                    registers
+                }),
             )?;
         }
         "audio-spi-sink" => {
@@ -330,7 +565,7 @@ fn register_with_resources(
                 Box::new(serial_sink::Sink::new(window.base)),
             )?;
         }
-        "renderer" => renderer::register(bus, window.base, window.size)?,
+        "renderer" => renderer::register(bus, window)?,
         "display" => {
             if window.size != 0x1000 || !window.options.is_empty() {
                 return Err("invalid display window or options".into());
@@ -345,8 +580,8 @@ fn register_with_resources(
                 Box::new(display::Display::new(window.base, clocks.clone(), config)?),
             )?;
         }
-        "clock-banks" => clocks::register(bus, window.base, window.size)?,
-        "lz" => lz::register(bus, window.base, window.size)?,
+        "clock-banks" => clocks::register(bus, window.base, window.size, &window.options)?,
+        "lz" => lz::register(bus, window.base, window.size, &window.options)?,
         "jpeg-encoder" => jpeg::register(bus, window)?,
         "jpeg-decoder" => jpeg::register_decoder(bus, window)?,
         "xp5-codec" => codec::register(bus, window)?,
@@ -383,10 +618,17 @@ fn register_with_resources(
             )?;
         }
         "panel-pll" => {
+            let options: panel_clock::Options = toml::Value::Table(window.options.clone())
+                .try_into()
+                .map_err(|e| format!("panel-pll options: {e}"))?;
             bus.register(
                 window.base,
                 window.size,
-                Box::new(panel_clock::PanelPll::new(window.base, clocks.clone())?),
+                Box::new(panel_clock::PanelPll::new(
+                    window.base,
+                    clocks.clone(),
+                    options,
+                )?),
             )?;
         }
         "clock-gates" | "power-gates" => {
@@ -417,19 +659,124 @@ fn register_with_resources(
             if window.base != 0xff909000 || window.size != 0x1000 {
                 return Err("invalid extended timer window".into());
             }
-            bus.register(
-                window.base,
-                window.size,
-                Box::new(timer::Timer::extended(window.base).with_pwm_outputs(resources.pwm.clone())),
-            )?;
+            let mut timer =
+                timer::Timer::extended(window.base).with_pwm_outputs(resources.pwm.clone());
+            // `focus_drive = { channel, gain, home_above, home_port, home_pin }`: the PWM pair of
+            // a focus motor that a companion-core servo drives (pins::FocusServo).
+            if let Some(drive) = window.options.get("focus_drive") {
+                let number = |key: &str| {
+                    drive
+                        .get(key)
+                        .and_then(toml::Value::as_integer)
+                        .ok_or_else(|| format!("extended timer focus_drive needs {key}"))
+                };
+                let channel = usize::try_from(number("channel")?)
+                    .ok()
+                    .filter(|n| *n < 6)
+                    .ok_or("focus_drive channel is 0..5")?;
+                let pad = |key: &str| {
+                    number(key).and_then(|n| {
+                        usize::try_from(n)
+                            .ok()
+                            .filter(|n| *n < 16)
+                            .ok_or_else(|| format!("focus_drive {key} is 0..15"))
+                    })
+                };
+                // `pwm_pins = [[port, pin], ...]`: the pads the PWM leaves on (optional).
+                let mut pwm_pins = Vec::new();
+                if let Some(list) = drive.get("pwm_pins") {
+                    for item in list
+                        .as_array()
+                        .ok_or("focus_drive pwm_pins is a list of [port, pin]")?
+                    {
+                        let pair: Vec<usize> = item
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|n| n.as_integer().and_then(|n| usize::try_from(n).ok()))
+                            .collect();
+                        match pair[..] {
+                            [port, pin] if port < 20 && pin < 16 => pwm_pins.push((port, pin)),
+                            _ => return Err("focus_drive pwm_pins is a list of [port, pin]".into()),
+                        }
+                    }
+                }
+                resources.pins.lock().unwrap().focus_servo =
+                    Some(fujimod_emulator_devices::xp5::pins::FocusServo {
+                        drive: 0,
+                        at_ns: 0,
+                        remainder: 0,
+                        gain: number("gain")?,
+                        home_above: number("home_above")?,
+                        home: (pad("home_port")?, pad("home_pin")?),
+                        started: false,
+                        enable: 0,
+                        pwm_pins,
+                    });
+                timer = timer.with_focus_drive(resources.pins.clone(), channel);
+            } else if !window.options.is_empty() {
+                return Err("extended timer takes no options but focus_drive".into());
+            }
+            bus.register(window.base, window.size, Box::new(timer))?;
         }
         "timer" | "timer-focus-capture" => {
-            if window.base != 0xff908000 || window.size != 0x1000 || !window.options.is_empty() {
-                return Err("invalid general timer window or options".into());
+            if window.base != 0xff908000 || window.size != 0x1000 {
+                return Err("invalid general timer window".into());
             }
-            let mut timer = timer::Timer::new(window.base).with_companion(companion);
+            // `external_count_channels`: general channels clocked by an external input
+            // (a command dial) that this board leaves idle.
+            let mut external = 0u16;
+            let mut focus_position = None;
+            let mut focus_inverted = false;
+            let mut idle_divide = 1u32;
+            for (key, value) in &window.options {
+                if key == "companion_idle_divide" {
+                    idle_divide = value
+                        .as_integer()
+                        .filter(|n| (1..=64).contains(n))
+                        .ok_or("companion_idle_divide takes 1..64")?
+                        as u32;
+                    continue;
+                }
+                if key == "focus_position_inverted" {
+                    focus_inverted = value
+                        .as_bool()
+                        .ok_or("focus_position_inverted takes a boolean")?;
+                    continue;
+                }
+                if key == "focus_position_channel" {
+                    focus_position = Some(
+                        value
+                            .as_integer()
+                            .filter(|n| (0..16).contains(n))
+                            .ok_or("focus_position_channel takes a channel 0..15")?
+                            as usize,
+                    );
+                    continue;
+                }
+                let channels = (key == "external_count_channels")
+                    .then(|| value.as_array())
+                    .flatten()
+                    .ok_or("invalid general timer options")?;
+                for channel in channels {
+                    let n = channel
+                        .as_integer()
+                        .filter(|n| (0..16).contains(n))
+                        .ok_or("external_count_channels takes channels 0..15")?;
+                    external |= 1 << n;
+                }
+            }
+            let mut timer = timer::Timer::new(window.base)
+                .with_companion(companion)
+                .with_companion_idle_divide(idle_divide)
+                .with_external_count(external);
             if window.kind == "timer-focus-capture" {
                 timer = timer.with_focus_capture(resources.pins.clone());
+            }
+            if let Some(channel) = focus_position {
+                timer = timer
+                    .with_focus_position(channel)
+                    .with_focus_position_inverted(focus_inverted);
             }
             bus.register(window.base, window.size, Box::new(timer))?;
         }
@@ -437,7 +784,9 @@ fn register_with_resources(
             bus.register(
                 window.base,
                 window.size,
-                Box::new(fujimod_emulator_devices::keyed_io::KeyedIoGroup::new(window.base)),
+                Box::new(fujimod_emulator_devices::keyed_io::KeyedIoGroup::new(
+                    window.base,
+                )),
             )?;
         }
         "adc" => {
@@ -447,34 +796,32 @@ fn register_with_resources(
             {
                 return Err("invalid ADC window or options".into());
             }
-            bus.register(
-                window.base,
-                window.size,
-                Box::new(adc::Adc::new(
-                    serde_json::from_value(
-                        serde_json::to_value(
-                            window
-                                .options
-                                .get("samples")
-                                .ok_or("ADC requires samples")?,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    )
+            let samples = window
+                .options
+                .get("samples")
+                .ok_or("ADC requires samples")?;
+            let adc = adc::Adc::new(
+                samples
+                    .clone()
+                    .try_into()
                     .map_err(|e| format!("ADC samples: {e}"))?,
-                )?),
             )?;
+            resources.adc_samples = Some(adc.external_samples());
+            bus.register(window.base, window.size, Box::new(adc))?;
         }
         "gpio" | "gpio-port3" => {
-            if window
-                .options
-                .keys()
-                .any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "input_irqs" | "companion_input_irqs" | "feedback" | "initial_outputs" | "initial_registers" | "initial_inputs" | "pad_model"
-                    )
-                })
-            {
+            if window.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "input_irqs"
+                        | "companion_input_irqs"
+                        | "feedback"
+                        | "initial_outputs"
+                        | "initial_registers"
+                        | "initial_inputs"
+                        | "pad_model"
+                )
+            }) {
                 return Err("unknown GPIO option".into());
             }
             if let Some(model) = window.options.get("pad_model") {
@@ -685,9 +1032,9 @@ pub fn register_all(
                     Some(length) => start.checked_add(length),
                     None => Some(bytes.len()),
                 };
-                let part = end
-                    .and_then(|end| bytes.get(start..end))
-                    .ok_or_else(|| format!("flash storage seed_file {path}: slice outside the file"))?;
+                let part = end.and_then(|end| bytes.get(start..end)).ok_or_else(|| {
+                    format!("flash storage seed_file {path}: slice outside the file")
+                })?;
                 storage.seed_bytes(offset, part)?;
             }
         }
@@ -698,12 +1045,9 @@ pub fn register_all(
         )?;
         aperture = true;
     }
-    for w in windows
-        .iter()
-        .filter(|w| {
-            w.kind != "flash-storage" && !general_dma::owns(&w.kind) && !audio::owns(&w.kind)
-        })
-    {
+    for w in windows.iter().filter(|w| {
+        w.kind != "flash-storage" && !general_dma::owns(&w.kind) && !audio::owns(&w.kind)
+    }) {
         match w.kind.as_str() {
             "imaging-serial-sink"
             | "focus-actuator"
@@ -715,7 +1059,6 @@ pub fn register_all(
             | "imaging-rifp-io"
             | "imaging-preview"
             | "imaging-buffer"
-            | "imaging-table"
             | "imaging-input"
             | "imaging-reset"
             | "movdc"
@@ -731,11 +1074,17 @@ pub fn register_all(
                     .filter(|w| w.kind == "panel-pll")
                     .map(|w| w.base)
                     .collect();
-                clocks::register_except(bus, w.base, w.size, &specialized)?;
+                clocks::register_except(bus, w.base, w.size, &specialized, &w.options)?;
             }
             "flash-storage-controller" => {
                 if w.base != 0xff90a000 || w.size != 0x1000 {
                     return Err("invalid serial-flash storage window".into());
+                }
+                if w.options
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "jedec_id" | "inherited_dummy_cycles"))
+                {
+                    return Err("unknown serial-flash storage-controller option".into());
                 }
                 let jedec = w
                     .options
@@ -751,13 +1100,23 @@ pub fn register_all(
                 {
                     flash_storage::Medium::Nor(storage) => {
                         let part = flash_storage_controller::Part::from_jedec(jedec)?;
-                        bus.register(
-                            w.base,
-                            w.size,
-                            Box::new(flash_storage_controller::Controller::new(storage, part)),
-                        )?;
+                        let mut controller =
+                            flash_storage_controller::Controller::new(storage, part);
+                        // The part's volatile dummy-cycle register as an earlier boot
+                        // stage left it, when the manifest declares that inherited state.
+                        if let Some(value) = w.options.get("inherited_dummy_cycles") {
+                            let cycles = value
+                                .as_integer()
+                                .and_then(|n| u8::try_from(n).ok())
+                                .ok_or("inherited_dummy_cycles must be a byte")?;
+                            controller = controller.inherit_volatile_dummy_cycles(cycles)?;
+                        }
+                        bus.register(w.base, w.size, Box::new(controller))?;
                     }
                     flash_storage::Medium::Nand(storage) => {
+                        if w.options.contains_key("inherited_dummy_cycles") {
+                            return Err("serial NAND has no inherited dummy-cycle register".into());
+                        }
                         // The X-E5 part identifies as W25N01JW-family 0xEFDC21.
                         if jedec != 0xefdc21 {
                             return Err("only 0xefdc21 serial-NAND geometry is supported".into());
@@ -798,6 +1157,9 @@ pub fn register_all(
         resources.storage.as_ref().filter(|_| aperture),
     )?;
     audio::register_all(bus, windows)?;
+    for window in windows.iter().filter(|w| w.kind == "lz") {
+        lz::wire_clock(bus, window)?;
+    }
     // Sensor command completion changes the receiver's active source. No
     // periodic polling deadline is needed to observe that causal edge.
     let sensors: Vec<_> = windows
@@ -831,17 +1193,4 @@ pub fn register_all(
         )?;
     }
     Ok(())
-}
-
-// An explicitly unmodeled window can be present in a board graph. Every access
-// still refuses; its presence supplies no completion or register value.
-struct UnmodeledBusDrain;
-impl fujimod_emulator_devices::Device for UnmodeledBusDrain {
-    fn name(&self) -> &'static str { "unmodeled-bus-drain" }
-    fn read(&mut self, cx: &mut fujimod_emulator_devices::Cx<'_>, _: u64, _: u8) -> u64 {
-        cx.unmodeled(); 0
-    }
-    fn write(&mut self, cx: &mut fujimod_emulator_devices::Cx<'_>, _: u64, _: u8, _: u64) {
-        cx.unmodeled();
-    }
 }
