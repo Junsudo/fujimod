@@ -18,6 +18,7 @@ pub mod ram_patch;
 mod xp4;
 mod xp5;
 pub mod xpp;
+pub use xp5::use_speed_loader;
 use image::{File, Packaging, Plan, Result, require};
 use serde::{Deserialize, Serialize};
 pub use xp4::{ColdStart, FileApi, SdCardRead, Setup, sd_card_fast_read::PackedStage};
@@ -65,6 +66,13 @@ pub struct StartupOptions {
     /// XP5 card startup only: the prelude also sets up and scans the installed flash, as stage
     /// one does. The SD image and its CRC stay the same.
     pub prepare_installed_flash: bool,
+    /// XP5 stock-selector startup only: end the card's RAM image here (see
+    /// `xp5::StockSelector::card_end`); `None` keeps the recipe's.
+    pub card_end: Option<usize>,
+    /// XP5 stock-selector startup only: the SD clock divider the loader reads the card with
+    /// (see `xp5::StockSelector::transfer_clock_divider`); `None` keeps the recipe's. 1 is the
+    /// loader's own divider.
+    pub transfer_clock_divider: Option<u8>,
 }
 
 impl StartupOptions {
@@ -138,7 +146,10 @@ pub struct VersionContract {
     pub current_minor: usize,
 }
 impl VersionContract {
-    fn verify(&self, ram: &[u8]) -> Result<()> {
+    /// `cut`: the image was ended early (a stock-selector card end); a proof wholly past its end
+    /// is code the firmware loads from the installed flash, not from this image, and is not
+    /// checked here. A proof across the end is refused.
+    fn verify(&self, ram: &[u8], cut: bool) -> Result<()> {
         for proof in [
             &self.version_getter,
             &self.comparison,
@@ -146,6 +157,9 @@ impl VersionContract {
             &self.current_major_setter,
             &self.current_minor_setter,
         ] {
+            if cut && proof.address >= ram.len() {
+                continue;
+            }
             image::hash(
                 image::extent(ram, proof.address, proof.size)?,
                 &proof.sha256,
@@ -655,6 +669,27 @@ impl Recipe {
                     if let Some(patches) = ram_patches {
                         patches.apply(&mut ram)?;
                     }
+                    require(
+                        options.card_end.is_none()
+                            || (!options.internal_flash
+                                && setup.stock_selector.is_some()
+                                && storage.is_none()),
+                        "A card end requires a stock-selector startup",
+                    )?;
+                    require(
+                        options.transfer_clock_divider.is_none()
+                            || (!options.internal_flash
+                                && setup.stock_selector.is_some()
+                                && storage.is_none()),
+                        "A transfer clock divider requires a stock-selector startup",
+                    )?;
+                    let mut bound = setup.clone();
+                    if let (Some(divider), Some(stock)) =
+                        (options.transfer_clock_divider, bound.stock_selector.as_mut())
+                    {
+                        stock.transfer_clock_divider = Some(divider);
+                    }
+                    let setup = &bound;
                     if options.internal_flash {
                         xp5::package_internal_flash(
                             &inverted,
@@ -671,6 +706,7 @@ impl Recipe {
                             ram,
                             options.hold_units()?,
                             options.stop,
+                            options.card_end,
                         )?
                     } else {
                         xp5::package_with_storage(
@@ -703,7 +739,7 @@ impl Recipe {
                 .ok_or_else(|| {
                     image::Error::Invalid("Missing RAM image for updater proof".into())
                 })?;
-            contract.verify(&ram.bytes)?;
+            contract.verify(&ram.bytes, options.card_end.is_some())?;
         }
         files.push(File::new(&self.update_filename, source.to_vec())?);
         Ok(files)
