@@ -1496,6 +1496,10 @@
               ],
               "description": "Register bits that must be set before the sensor answers a register read; absent,\nreads are not gated."
             },
+            "single_read": {
+              "description": "A register read is a transfer of its own: one read packet submitted with the\ncommand interface's read transfer kind (descriptor 0x30401) instead of a packet in\nthe standard list.",
+              "type": "boolean"
+            },
             "standby_gate": {
               "anyOf": [
                 {

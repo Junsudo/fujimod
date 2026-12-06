@@ -10,7 +10,8 @@
         "register": 0,
         "mask": 1
       },
-      "basis": "The 102 MP sensor of the GFX100RF. Its register map is not decoded. The still sequence reads sensor registers with register 0x59 unwritten (seen in a run: a full shutter press with a card stopped on it), as the X-H2S does, so the X-Trans CMOS 5 HR read gate does not apply. The standby gate is the X-Trans CMOS 5 HR's, which the GFX100RF 1.12, 1.13 and 1.14 boots ran with to the first-start screen; it is not measured on this sensor. Its fast readout is not decoded."
+      "single_read": true,
+      "basis": "The 102 MP sensor of the GFX100RF. Its register map is not decoded. The firmware's register reader (1.13 0x31b5b98) submits each read as one 0x82 packet with transfer kind 3 (descriptor 0x30401), while its writer (0x31b5a9c) submits 0x81 packets with kind 1 (read in the 1.13 code). The still sequence reads sensor registers with register 0x59 unwritten (seen in a run: a full shutter press with a card stopped on it), as the X-H2S does, so the X-Trans CMOS 5 HR read gate does not apply. The standby gate is the X-Trans CMOS 5 HR's, which the GFX100RF 1.12, 1.13 and 1.14 boots ran with to the first-start screen; it is not measured on this sensor. Its fast readout is not decoded."
     }
   }
 }

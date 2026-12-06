@@ -209,6 +209,10 @@ pub struct Xp4LensMount {
     pub mounted: bool,
     /// MISO level when the lens is not driving the bus.
     pub miso_high: bool,
+    /// The lens supplies follow the supply pads' data register alone. Otherwise a pad set in either of its
+    /// bank's first two registers counts as driven.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supply_data_only: bool,
 }
 
 /// How a sensor-shift stage is wired: its position sensor and its coil drive.
@@ -281,6 +285,51 @@ impl BodyHardware {
                     body.id
                 ));
             }
+        }
+        if let Some(linked) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_storage_dma_linked.as_ref())
+        {
+            linked
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(audio) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_storage_dma_audio.as_ref())
+        {
+            audio
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(timing) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_sensor_frame_timing.as_ref())
+        {
+            timing
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(video) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_video.as_ref())
+        {
+            video
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
+        }
+        if let Some(develop) = self
+            .reset_inputs
+            .as_ref()
+            .and_then(|reset| reset.xp4_still_develop.as_ref())
+        {
+            develop
+                .validate()
+                .map_err(|error| format!("body {}: {error}", body.id))?;
         }
         let connection = |id: &str| {
             body.connections
@@ -437,6 +486,11 @@ pub enum PeripheralPart {
         /// decoded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fast_readout: Option<SensorFastReadout>,
+        /// A register read is a transfer of its own: one read packet submitted with the
+        /// command interface's read transfer kind (descriptor 0x30401) instead of a packet in
+        /// the standard list.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        single_read: bool,
         /// How these facts were established.
         basis: String,
     },

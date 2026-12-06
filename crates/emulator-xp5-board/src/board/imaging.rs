@@ -193,6 +193,14 @@ pub fn register_all(
                     sensor.clone(),
                     ticks(&window.options, "command_latency_us")?,
                 )?;
+                // The body's sensor part: register reads are single-read transfers.
+                let command = match window.options.get("single_read_descriptor") {
+                    None => command,
+                    Some(toml::Value::Boolean(true)) => command.with_single_read_descriptor(),
+                    Some(_) => {
+                        return Err("imaging-sensor single_read_descriptor must be true".into());
+                    }
+                };
                 // Bring-up option: unmodeled words of the window keep their last write.
                 if window
                     .options
@@ -243,6 +251,7 @@ pub fn register_all(
                             error_irqs,
                             output_channels,
                             timing_output,
+                            timing_without_link: false,
                             control: slvs::Control {
                                 run_mask: 0x11,
                                 run_value: 0x11,
