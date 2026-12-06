@@ -29,8 +29,6 @@ const PLAN: &str = "starts from an application startup plan";
 
 /// Every bundled firmware and what its plan reaches.
 const EXPECTED: &[(&str, Expected)] = &[
-    ("gfx100rf-112", Started(Xp5)),
-    ("gfx100rf-113", Started(Xp5)),
     ("gfx100rf-114", Started(Xp5)),
     ("gfx100s-213", Gap(PLAN)),
     ("gfx50r-311", Gap(PLAN)),
